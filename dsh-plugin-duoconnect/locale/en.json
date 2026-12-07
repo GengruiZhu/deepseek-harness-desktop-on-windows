@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DuoConnect bridge",
+    "description": "Lets external agents (Claude Code, Codex, Gemini, custom CLIs) dispatch work to DSH over MCP, and registers DSH tools that call those agents back. Bidirectional, with a local bearer token.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,29 @@
+- insert:
+    - id: duoconnect
+      name: dsh-plugin-duoconnect
+      config:
+        # 入站：外部 agent 通过 MCP（HTTP 或 stdio 桥）把活派给 DSH。
+        # port: 0 表示随机端口，实际端口写入 ~/.dsh/duoconnect/state.json。
+        inbound:
+          host: 127.0.0.1
+          port: 47821
+          waitTimeoutMs: 600000
+          maxOutputChars: 60000
+          autoApprove: false
+        # 出站：DSH 侧可调用的外部 agent 命令。args 里的 {prompt} 会替换成任务文本；
+        # 没有 {prompt} 时把任务写进 stdin。
+        outbound:
+          agents:
+            - name: claude
+              command: claude
+              args: ["-p", "{prompt}"]
+              timeoutMs: 600000
+            - name: codex
+              command: codex
+              args: ["exec", "{prompt}"]
+              timeoutMs: 600000
+            - name: gemini
+              command: gemini
+              args: ["-p", "{prompt}"]
+              timeoutMs: 600000
+          # 也可以加任意 CLI：command + args（{prompt} 替换任务文本；不写则任务进 stdin）+ env/cwd/timeoutMs。

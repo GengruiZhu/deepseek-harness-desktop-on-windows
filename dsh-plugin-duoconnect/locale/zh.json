@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DuoConnect 双向互通",
+    "description": "让外部 agent（Claude Code / Codex / Gemini / 自定义 CLI）通过 MCP 把任务派给 DSH，同时给 DSH 注册工具去调用这些外部 agent；双向可调用、带本地令牌鉴权。",
+    "detail": "docs/DETAIL.md"
+  }
+}

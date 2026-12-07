@@ -1,0 +1,41 @@
+{
+  "name": "dsh-plugin-duoconnect",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Bidirectional bridge between DeepSeek Harness and other coding agents: external agents can dispatch work to DSH over MCP, and DSH can call Claude Code / Codex / Gemini / custom CLIs as tools.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "bin",
+    "docs",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "mcp",
+    "agent",
+    "bridge"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GengruiZhu/deepseek-harness-desktop-on-windows.git",
+    "directory": "dsh-plugin-duoconnect"
+  }
+}
