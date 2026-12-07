@@ -4582,9 +4582,70 @@ function PetsSection() {
 			} catch (_) { /* 改不动标题不影响插件其它功能 */ }
 		}
 
+		// ==================== 斜杠菜单性能修复（内核技能组截断） ====================
+		// 官方内核在输入框出现 "/" 时会打开下拉菜单，其中「技能」组的 candidates 是
+		// rankByName(全部技能, query).map(...) —— 不截断；MenuView 也不做虚拟滚动，
+		// group.items.map 把每一行都渲染成 button。技能多的机器（本机约 300 个）下，
+		// 每敲一个键都要重建并重排几百行，输入框因此卡顿，即使这段 "/xxx" 只是普通文字。
+		// 这里在客户端把技能源的返回行截到 SLASH_SKILL_ROWS 条：只影响下拉里「显示多少行」，
+		// 命令组（/usage 等）完全不动；命令的解析、参数、回车执行全走内核原路径，不受影响。
+		// 可用 window.__DSH_SLASH_SKILL_ROWS 覆盖条数（<=0 表示关闭本修复，恢复官方行为）。
+		function installSlashSkillRowLimit(ctx) {
+			let attempts = 0;
+			const run = () => {
+				attempts += 1;
+				try {
+					const triggers = typeof ctx.get === "function" ? ctx.get("inputTriggers") : undefined;
+					if (!triggers) return false;
+					const readLimit = () => {
+						const raw = typeof window !== "undefined" ? Number(window.__DSH_SLASH_SKILL_ROWS) : NaN;
+						return Number.isFinite(raw) ? Math.floor(raw) : 50;
+					};
+					const patchSource = (source) => {
+						if (!source || source.trigger !== "/" || source.name !== "skill") return;
+						if (source.__dshZhuzhuRowLimited) return;
+						const original = source.candidates;
+						if (typeof original !== "function") return;
+						source.candidates = async function (session, request) {
+							const rows = await original.call(this, session, request);
+							const limit = readLimit();
+							if (limit <= 0 || !Array.isArray(rows) || rows.length <= limit) return rows;
+							return rows.slice(0, limit);
+						};
+						source.__dshZhuzhuRowLimited = true;
+					};
+					const live = triggers.live;
+					if (live && Array.isArray(live.sources)) {
+						for (const source of live.sources) patchSource(source);
+					}
+					// 万一技能源比本插件晚注册：包一层 registerSource，注册时顺手打补丁。
+					const register = triggers.registerSource;
+					if (typeof register === "function" && !triggers.__dshZhuzhuRowLimitHooked) {
+						triggers.registerSource = function (source) {
+							try { patchSource(source); } catch (_) { /* 补丁失败不影响注册 */ }
+							return register.call(this, source);
+						};
+						triggers.__dshZhuzhuRowLimitHooked = true;
+					}
+					return true;
+				} catch (error) {
+					try { console.warn("[ds_zhuzhu_use] slash skill row limit skipped:", error); } catch (_) { /* 日志失败无所谓 */ }
+					return true; // 意外错误不重试，避免刷屏
+				}
+			};
+			const runWithRetry = () => {
+				if (run()) return;
+				// 服务还没就绪（客户端插件加载顺序不保证）：稍后重试几次。
+				if (attempts < 6) setTimeout(runWithRetry, 600);
+			};
+			runWithRetry();
+		}
+
 		function apply(ctx) {
 			// 设置页要拿 ctx.remote.pluginManager 和 ctx.layout，把上下文留给它们。
 			pluginCtx = ctx;
+			// 斜杠菜单「技能组」行数上限：修输入框出现 "/" 后的卡顿（见上方说明）。
+			installSlashSkillRowLimit(ctx);
 			ctx.slots.inject("conversation.input.dock", () =>
 				ctx.slots.register({
 					name: "conversation.input.dock",
