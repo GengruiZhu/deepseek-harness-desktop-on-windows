@@ -115,6 +115,18 @@ check('default dataDir under DSH_HOME (not package)', dataDir === (apply.lastDat
   emit({ type: 'tool/result', data: { message: { toolCallId: 'slow1', isError: false } } })
   check('slow call writes nudge', String(contexts[0].text()).includes('耗时'), String(contexts[0].text()).slice(0, 120))
 
+  // 8.5 会话隔离：别的会话 turn/end 不应重置本会话计数
+  const emit2 = (session, event) => eventHandlers[0](session, event)
+  const sx = { id: 'sess-x' }, sy = { id: 'sess-y' }
+  for (let i = 0; i < 9; i++) emit2(sx, { type: 'tool/call', data: { callId: `x${i}`, name: 'pwsh', arguments: JSON.stringify({ cmd: `echo ${i}` }) } })
+  emit2(sy, { type: 'turn/end', data: { reason: 'completed' } })
+  const afterOther = JSON.parse(readFileSync(join(dataDir, 'nudge.json'), 'utf8'))
+  check('other session turn/end does not nudge this session', !afterOther['host'] || !(afterOther['host'].text || '').includes('步骤不少'), afterOther)
+  emit2(sx, { type: 'turn/end', data: { reason: 'completed' } })
+  const afterOwn = JSON.parse(readFileSync(join(dataDir, 'nudge.json'), 'utf8'))
+  check('session-scoped nudge written for its own session', Boolean(afterOwn['sess-x'] && afterOwn['sess-x'].text.includes('步骤不少')), afterOwn)
+  await byName.skill_recall.execute({ query: 'DSH 插件' }, { agent: { id: 'sess-x' } })  // 清掉 sx 的 nudge，好验证 host 的清除
+
   // 8. nudge 被 recall 清除
   await byName.skill_recall.execute({ query: 'DSH 插件' })
   check('recall clears nudge', !String(contexts[0].text()).includes('[SelfEvo 提示]'), String(contexts[0].text()))

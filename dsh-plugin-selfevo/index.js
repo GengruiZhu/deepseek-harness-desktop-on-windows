@@ -154,12 +154,16 @@ export function apply(ctx, rawConfig = {}) {
     }
   } catch { /* seed 复制失败不影响使用 */ }
 
-  const runtime = {
-    turnToolCalls: 0,
-    recentCalls: [],
-    lastSkillRecallAt: 0,
-    lastToolCallAt: 0,
-    inflight: new Map(),
+  // 运行态按会话隔离：宿主可能同时跑 GUI、QQ 私聊、QQ 群聊、子智能体
+  const runtimes = new Map()
+  const runtimeFor = key => {
+    const k = key || 'host'
+    let r = runtimes.get(k)
+    if (!r) {
+      r = { turnToolCalls: 0, recentCalls: [], lastSkillRecallAt: 0, lastToolCallAt: 0, inflight: new Map() }
+      runtimes.set(k, r)
+    }
+    return r
   }
 
   const log = line => { try { appendFileSync(logPath, `${iso()} ${line}\n`) } catch { /* ignore */ } }
@@ -437,70 +441,88 @@ export function apply(ctx, rawConfig = {}) {
     return { ok: true, decision, remaining: q.length }
   }
 
-  // ---------- L3 事件层（真实 DSH 事件） ----------
-  function setNudge(text) {
-    try { writeJson(nudgePath, { at: now(), text: String(text).slice(0, 500) }) } catch { /* ignore */ }
+  // ---------- L3 事件层（真实 DSH 事件，状态按会话隔离） ----------
+  function readNudges() {
+    const all = readJson(nudgePath, {})
+    return all && typeof all === 'object' && !Array.isArray(all) ? all : {}
   }
 
-  function clearNudge() {
-    try { writeJson(nudgePath, { at: 0, text: '' }) } catch { /* ignore */ }
+  function setNudge(key, text) {
+    try {
+      const all = readNudges()
+      all[key || 'host'] = { at: now(), text: String(text).slice(0, 500) }
+      writeJson(nudgePath, all)
+    } catch { /* ignore */ }
   }
 
-  function handleToolCall(data) {
-    runtime.turnToolCalls += 1
-    runtime.lastToolCallAt = now()
+  function clearNudge(key) {
+    try {
+      const all = readNudges()
+      const k = key || 'host'
+      if (all[k]) { delete all[k]; writeJson(nudgePath, all) }
+    } catch { /* ignore */ }
+  }
+
+  function handleToolCall(data, key) {
+    const r = runtimeFor(key)
+    r.turnToolCalls += 1
+    r.lastToolCallAt = now()
     const name = String(data && data.name || '')
     const args = String(data && data.arguments || '')
-    const key = `${name}:${hash(args)}`
-    runtime.recentCalls.push(key)
-    if (runtime.recentCalls.length > 30) runtime.recentCalls.shift()
-    runtime.inflight.set(String(data && data.callId || ''), { name, at: now() })
-    const repeats = runtime.recentCalls.filter(k => k === key).length
+    const sig = `${name}:${hash(args)}`
+    r.recentCalls.push(sig)
+    if (r.recentCalls.length > 30) r.recentCalls.shift()
+    r.inflight.set(String(data && data.callId || ''), { name, at: now() })
+    const repeats = r.recentCalls.filter(k => k === sig).length
     if (repeats >= cfg.loopRepeatThreshold) {
-      log(`loop suspected on ${name} x${repeats}`)
-      setNudge(`检测到同一调用（${name}）连续重复 ${repeats} 次：先停下，换策略或向人确认，不要继续原样重试。`)
+      log(`loop suspected on ${name} x${repeats} [${key || 'host'}]`)
+      setNudge(key, `检测到同一调用（${name}）连续重复 ${repeats} 次：先停下，换策略或向人确认，不要继续原样重试。`)
     }
   }
 
-  function handleToolResult(data) {
+  function handleToolResult(data, key) {
+    const r = runtimeFor(key)
     const msg = (data && data.message) || {}
     const callId = String(msg.toolCallId || '')
-    const start = runtime.inflight.get(callId)
-    runtime.inflight.delete(callId)
+    const start = r.inflight.get(callId)
+    r.inflight.delete(callId)
     const name = start ? start.name : ''
     const elapsed = start ? now() - start.at : 0
     const ok = msg.isError !== true
     if (elapsed > cfg.longCallMs) {
-      log(`slow tool ${name} ${Math.round(elapsed / 1000)}s`)
-      setNudge(`刚才的 ${name} 调用耗时 ${Math.round(elapsed / 1000)} 秒：这类操作适合写成脚本/后台任务，下次先拆开。`)
+      log(`slow tool ${name} ${Math.round(elapsed / 1000)}s [${key || 'host'}]`)
+      setNudge(key, `刚才的 ${name} 调用耗时 ${Math.round(elapsed / 1000)} 秒：这类操作适合写成脚本/后台任务，下次先拆开。`)
     }
     return { name, ok, elapsed }
   }
 
-  function handleTurnEnd(data) {
+  function handleTurnEnd(data, key) {
+    const r = runtimeFor(key)
     const success = !data || data.reason === undefined || data.reason === 'completed'
-    const calls = runtime.turnToolCalls
-    const usedSkill = runtime.lastSkillRecallAt > 0
+    const calls = r.turnToolCalls
+    const usedSkill = r.lastSkillRecallAt > 0
     if (success && calls >= cfg.nudgeAfterToolCalls && !usedSkill) {
-      setNudge('这轮步骤不少且没用到既有技能：如果有可复用流程，用 skill_manage create 记下来（description 写清"什么时候该用它"）；如果是新坑，patch 进已有技能。')
-      log(`nudge turn calls=${calls}`)
+      setNudge(key, '这轮步骤不少且没用到既有技能：如果有可复用流程，用 skill_manage create 记下来（description 写清"什么时候该用它"）；如果是新坑，patch 进已有技能。')
+      log(`nudge turn calls=${calls} [${key || 'host'}]`)
     }
     if (success && calls > 0 && !usedSkill && calls < cfg.nudgeAfterToolCalls) {
-      log(`turn end calls=${calls} (below nudge threshold)`)
+      log(`turn end calls=${calls} (below nudge threshold) [${key || 'host'}]`)
     }
-    runtime.turnToolCalls = 0
-    runtime.recentCalls = []
-    runtime.lastSkillRecallAt = 0
-    runtime.inflight.clear()
+    r.turnToolCalls = 0
+    r.recentCalls = []
+    r.lastSkillRecallAt = 0
+    r.inflight.clear()
+    runtimes.delete(key || 'host')
   }
 
   try {
     ctx.on('session/event', (session, event) => {
       try {
         if (!event || typeof event.type !== 'string') return
-        if (event.type === 'tool/call') handleToolCall(event.data)
-        else if (event.type === 'tool/result') handleToolResult(event.data)
-        else if (event.type === 'turn/end') handleTurnEnd(event.data)
+        const key = String((session && session.id) || 'host')
+        if (event.type === 'tool/call') handleToolCall(event.data, key)
+        else if (event.type === 'tool/result') handleToolResult(event.data, key)
+        else if (event.type === 'turn/end') handleTurnEnd(event.data, key)
       } catch (error) { log(`event ${event && event.type}: ${error instanceof Error ? error.message : String(error)}`) }
     })
   } catch (error) {
@@ -509,10 +531,11 @@ export function apply(ctx, rawConfig = {}) {
 
   // ---------- Router：把 nudge / 使用指引注入模型上下文 ----------
   function nudgeText() {
-    const n = readJson(nudgePath, { at: 0, text: '' })
-    if (!n || !n.text) return ''
-    if (now() - (n.at || 0) > cfg.nudgeTtlMinutes * 60000) return ''
-    return `\n\n[SelfEvo 提示] ${n.text}`
+    const all = readNudges()
+    const fresh = Object.values(all)
+      .filter(n => n && typeof n === 'object' && n.text && now() - (n.at || 0) <= cfg.nudgeTtlMinutes * 60000)
+      .sort((a, b) => (b.at || 0) - (a.at || 0))[0]
+    return fresh ? `\n\n[SelfEvo 提示] ${fresh.text}` : ''
   }
 
   try {
@@ -573,7 +596,7 @@ export function apply(ctx, rawConfig = {}) {
         pinned: existsSync(pinnedPath) ? readText(pinnedPath, '').split('\n').filter(l => l.startsWith('- ')).length : 0,
       },
       pendingReviews: listReview().length,
-      lastNudgeAt: readJson(nudgePath, { at: 0 }).at || 0,
+      lastNudgeAt: Math.max(0, ...Object.values(readNudges()).map(n => (n && typeof n === 'object' && n.at) || 0)),
     }
   }
 
@@ -650,8 +673,8 @@ export function apply(ctx, rawConfig = {}) {
         additionalProperties: false,
       },
       output: { schema: objectSchema, render: (_a, v) => out(v) },
-      async execute(a) {
-        clearNudge()
+      async execute(a, exec) {
+        clearNudge(exec && exec.agent && exec.agent.id)
         if (a.op === 'list') return { skills: listSkills(true).map(s => ({ slug: s.slug, status: s.status, description: s.meta?.description || '', updated: s.meta?.updated || '' })) }
         if (a.op === 'create' || a.op === 'patch') return writeSkill(a)
         if (a.op === 'pin') return queueReview('pin-skill', { name: slugify(a.name) }, a.note || '模型建议钉住，等人确认')
@@ -665,9 +688,10 @@ export function apply(ctx, rawConfig = {}) {
       description: '按任务检索技能（关键词 0.6 + 使用频率 0.2 + 新近度 0.2 打分），返回 top-k。复杂任务开始前先调。',
       parameters: { type: 'object', properties: { query: { type: 'string' }, k: { type: 'number' } }, required: ['query'], additionalProperties: false },
       output: { schema: objectSchema, render: (_a, v) => out(v) },
-      async execute(a) {
+      async execute(a, exec) {
+        const key = exec && exec.agent && exec.agent.id
         const matches = recallSkills(String(a.query || ''), a.k || cfg.maxRecall)
-        if (matches.length) { runtime.lastSkillRecallAt = now(); clearNudge() }
+        if (matches.length) { runtimeFor(key).lastSkillRecallAt = now(); clearNudge(key) }
         return { matches }
       },
     })

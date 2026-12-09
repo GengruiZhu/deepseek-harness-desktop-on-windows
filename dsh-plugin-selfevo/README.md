@@ -1,4 +1,4 @@
-# dsh-plugin-selfevo 0.0.2
+# dsh-plugin-selfevo 0.0.3
 
 跨会话**技能库 + 两阶段记忆 + 复核队列 + 看门狗**，给 DeepSeek Harness（DSH）用。独立实现，只用 Node 内置模块。
 
@@ -26,6 +26,12 @@ plugin_manager install_bundle  target=E:\path\to\dsh-plugin-selfevo
 | `journal` | 第一人称工作日志（当时怎么想） |
 | `review_queue` | list / approve / reject：钉住与归档只有 approve 才生效 |
 | `selfevo_maintain` | 手动维护：压缩 + 生命周期迁移 + 体检报告 |
+
+## 0.0.3 变更
+
+- **运行态按会话隔离**：GUI、QQ 私聊、QQ 群聊、子智能体可能同时在线；计数、循环检测、慢调用计时、nudge 都按 `session.id` 分开，别的会话 `turn/end` 不会重置本会话计数。
+- **与 aurabot QQ 共存**：同一宿主进程里 aurabot 的会话（`aurabot-private` / `aurabot-private-long` / `aurabot-social` / `aurabot-subagent`）**自动获得**这批全局工具和系统提示里的 selfevo 指引，技能/记忆库与 GUI 共用。
+- 已知限制：`systemPrompt` 注入是宿主全局的，别的会话触发的 nudge 会以"最新一条"出现在所有会话上下文里（TTL 30 分钟，本会话任一 skill 调用即清）；无法按会话过滤（`AssembleContext` 只给 agent scope，不给 session）。
 
 ## 四层结构
 
