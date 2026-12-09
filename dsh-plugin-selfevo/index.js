@@ -1026,7 +1026,7 @@ export function apply(ctx, rawConfig = {}) {
           const own = currentChatId()
           if (own) return { scope: kbSummary() }
           const wanted = String(a.chat || '').trim()
-          if (wanted) return { scope: withScope('chat-' + safeNs(wanted), () => kbSummary()) }
+          if (wanted) return { scope: withScope('chat-' + safeNs(wanted), () => { importDialogue(wanted); return kbSummary() }) }
           return { scope: kbSummary(), chats: kbChats() }
         })
       },
@@ -1055,9 +1055,10 @@ export function apply(ctx, rawConfig = {}) {
       async execute(a, exec) {
         return runScoped(exec, () => {
           const own = currentChatId()
-          const wanted = own || String(a.chat || '').trim()
+          if (own) return importDialogue(own)
+          const wanted = String(a.chat || '').trim()
           if (!wanted) return { imported: 0, reason: 'not a QQ chat scope; specify chat' }
-          return importDialogue(wanted)
+          return withScope('chat-' + safeNs(wanted), () => importDialogue(wanted))
         })
       },
     })
