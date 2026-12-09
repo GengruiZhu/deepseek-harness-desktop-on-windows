@@ -557,6 +557,15 @@ export function apply(ctx, rawConfig = {}) {
     return out.sort((a, b) => b.score - a.score).slice(0, Math.max(1, Math.min(Number(k) || 10, 50)))
   }
 
+  function ensureChatInfo(chatId) {
+    if (!chatId) return
+    try {
+      if (currentChatId()) return
+      const meta = kbChats().find(c => c.chatId === String(chatId))
+      writeJson(join(dataDir, 'kb', 'chat.json'), { chatId: String(chatId), title: (meta && meta.title) || '' })
+    } catch { /* ignore */ }
+  }
+
   function kbSummary() {
     const info = kbInfo()
     const lines = readText(kbDialogue, '').split('\n').filter(Boolean).length
@@ -598,7 +607,7 @@ export function apply(ctx, rawConfig = {}) {
     return visit(url, 0)
   }
 
-  async function kbAddFile(src, note, root) {
+  async function kbAddFile(src, note, root, chatId) {
     if (!cfg.kbEnabled) throw new Error('knowledge base disabled')
     const raw = String(src || '').trim()
     if (!raw) throw new Error('path is required')
@@ -616,6 +625,10 @@ export function apply(ctx, rawConfig = {}) {
     if (buf.length > maxBytes) throw new Error('file too large')
     const h = createHash('sha1').update(buf).digest('hex')
     const safe = String(name).replace(/[^\w.\-\u4e00-\u9fa5]+/g, '_').slice(0, 80) || 'file'
+    if (chatId && !existsSync(join(root, 'kb', 'chat.json'))) {
+      const meta = kbChats().find(c => c.chatId === String(chatId))
+      writeJson(join(root, 'kb', 'chat.json'), { chatId: String(chatId), title: (meta && meta.title) || '' })
+    }
     const filesDir = join(root, 'kb', 'files')
     ensureDir(filesDir)
     const stored = join(filesDir, `${h.slice(0, 12)}-${safe}`)
@@ -1008,7 +1021,7 @@ export function apply(ctx, rawConfig = {}) {
           const own = currentChatId()
           const wanted = own ? '' : String(a.chat || '').trim()
           const run = () => {
-            if (!own && wanted) importDialogue(wanted)
+            if (!own && wanted) { ensureChatInfo(wanted); importDialogue(wanted) }
             return { hits: kbSearchLocal(String(a.query || ''), a.k) }
           }
           return wanted ? withScope('chat-' + safeNs(wanted), run) : run()
@@ -1026,7 +1039,7 @@ export function apply(ctx, rawConfig = {}) {
           const own = currentChatId()
           if (own) return { scope: kbSummary() }
           const wanted = String(a.chat || '').trim()
-          if (wanted) return { scope: withScope('chat-' + safeNs(wanted), () => { importDialogue(wanted); return kbSummary() }) }
+          if (wanted) return { scope: withScope('chat-' + safeNs(wanted), () => { ensureChatInfo(wanted); importDialogue(wanted); return kbSummary() }) }
           return { scope: kbSummary(), chats: kbChats() }
         })
       },
@@ -1042,7 +1055,7 @@ export function apply(ctx, rawConfig = {}) {
           const own = currentChatId()
           const wanted = own ? '' : String(a.chat || '').trim()
           const root = wanted ? scopeRootFor('chat-' + safeNs(wanted)) : dataDir
-          return kbAddFile(a.path, a.note || '', root)
+          return kbAddFile(a.path, a.note || '', root, wanted)
         })
       },
     })
@@ -1058,7 +1071,7 @@ export function apply(ctx, rawConfig = {}) {
           if (own) return importDialogue(own)
           const wanted = String(a.chat || '').trim()
           if (!wanted) return { imported: 0, reason: 'not a QQ chat scope; specify chat' }
-          return withScope('chat-' + safeNs(wanted), () => importDialogue(wanted))
+          return withScope('chat-' + safeNs(wanted), () => { ensureChatInfo(wanted); return importDialogue(wanted) })
         })
       },
     })
