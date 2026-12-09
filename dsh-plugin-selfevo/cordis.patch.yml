@@ -17,6 +17,10 @@
         loopRepeatThreshold: 3
         # 慢调用阈值（毫秒）
         longCallMs: 600000
+        # 陌生人（aurabot-social）的 QQ 会话是否各用独立技能/记忆库
+        isolateSocialChats: true
+        # aurabot 的 chatId↔sessionId 映射；留空 = ~/.dsh/plugins-data/aurabot/sessions.json
+        aurabotSessionsPath: ''
         # 每日体检报告（dataDir/reports/YYYY-MM-DD.md）
         dailyReport: true
         reportKeepDays: 14

@@ -27,6 +27,7 @@
 
 ```
 selfevo/
+├── scopes/chat-<chatId>/   ← 陌生人 QQ 会话的独立库（isolateSocialChats）
 ├── skills/<slug>/SKILL.md
 ├── usage.jsonl
 ├── memory/{raw.jsonl,summary.md,pinned.md}
@@ -42,7 +43,7 @@ selfevo/
 
 ## 配置（cordis.patch.yml）
 
-`dataDir` / `idleMinutes` / `staleAfterDays` / `archiveAfterDays` / `nudgeAfterToolCalls` / `nudgeTtlMinutes` / `loopRepeatThreshold` / `longCallMs` / `dailyReport` / `reportKeepDays`。
+`dataDir` / `idleMinutes` / `staleAfterDays` / `archiveAfterDays` / `nudgeAfterToolCalls` / `nudgeTtlMinutes` / `loopRepeatThreshold` / `longCallMs` / `dailyReport` / `reportKeepDays` / `isolateSocialChats` / `aurabotSessionsPath`。
 
 ## 与《Super-agent 设计探索》的对应
 

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, readFileSync, existsSync, statSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync, existsSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -130,6 +130,35 @@ check('default dataDir under DSH_HOME (not package)', dataDir === (apply.lastDat
   // 8. nudge 被 recall 清除
   await byName.skill_recall.execute({ query: 'DSH 插件' })
   check('recall clears nudge', !String(contexts[0].text()).includes('[SelfEvo 提示]'), String(contexts[0].text()))
+
+  // 8.6 陌生人隔离：aurabot-social 的会话按 chatId 独立，主人私聊/GUI 用主库
+  const auraDir = join(home, 'plugins-data', 'aurabot')
+  mkdirSync(auraDir, { recursive: true })
+  writeFileSync(join(auraDir, 'sessions.json'), JSON.stringify({
+    chats: {
+      'private:111': { sessionId: 'sess-owner', preset: 'aurabot-private', level: 'full' },
+      'private:222': { sessionId: 'sess-stranger', preset: 'aurabot-social', level: 'social' },
+    },
+  }), 'utf8')
+  const strangerCreate = await byName.skill_manage.execute(
+    { op: 'create', name: 'stranger-memory', description: '易先生那边学到的', content: 'x' },
+    { agent: { id: 'sess-stranger' } },
+  )
+  check('social session writes into its own scope', String(strangerCreate.path).includes('scopes') && String(strangerCreate.path).includes('private_222'), strangerCreate.path)
+  const sharedList = await byName.skill_manage.execute({ op: 'list' })
+  const strangerList = await byName.skill_manage.execute({ op: 'list' }, { agent: { id: 'sess-stranger' } })
+  check('shared list does not see stranger skill', !sharedList.skills.some(s => s.slug === 'stranger-memory'), sharedList.skills.map(s => s.slug))
+  check('stranger list sees only its own scope', strangerList.skills.length === 1 && strangerList.skills[0].slug === 'stranger-memory', strangerList.skills)
+  await byName.memory_note.execute({ text: '易先生说他是重庆人', scope: 'user', weight: 0.9 }, { agent: { id: 'sess-stranger' } })
+  const sharedSearch = await byName.memory_search.execute({ query: '重庆' })
+  const strangerSearch = await byName.memory_search.execute({ query: '重庆' }, { agent: { id: 'sess-stranger' } })
+  check('shared memory does not see stranger note', sharedSearch.hits.length === 0, sharedSearch.hits.length)
+  check('stranger memory sees own note', strangerSearch.hits.length === 1, strangerSearch.hits.length)
+  const ownerCreate = await byName.skill_manage.execute(
+    { op: 'create', name: 'owner-skill', description: '主人/GUI 共用', content: 'y' },
+    { agent: { id: 'sess-owner' } },
+  )
+  check('owner (full) session writes into shared root', !String(ownerCreate.path).includes('scopes'), ownerCreate.path)
 
   // 9. 清理
   for (const d of disposers) { try { d() } catch { /* ignore */ } }

@@ -38,6 +38,10 @@ const DEFAULTS = {
   maxNotesPerConsolidate: 80,
   dailyReport: true,
   reportKeepDays: 14,
+  // 陌生人的 QQ 会话（aurabot-social）默认独立存储：每个聊天一份技能/记忆，不污染主库
+  isolateSocialChats: true,
+  // aurabot 的 chatId↔sessionId 映射文件；留空 = ~/.dsh/plugins-data/aurabot/sessions.json
+  aurabotSessionsPath: '',
 }
 
 const STATUS = { draft: 'draft', active: 'active', stale: 'stale', archived: 'archived', pinned: 'pinned' }
@@ -124,19 +128,66 @@ function normalizeStatus(meta) {
 export function apply(ctx, rawConfig = {}) {
   const cfg = { ...DEFAULTS, ...(rawConfig || {}) }
   const dshHome = process.env.DSH_HOME || join(process.env.USERPROFILE || homedir(), '.dsh')
-  const dataDir = (cfg.dataDir && String(cfg.dataDir).trim()) ? String(cfg.dataDir).trim() : join(dshHome, 'selfevo')
-  const skillsDir = join(dataDir, 'skills')
-  const memDir = join(dataDir, 'memory')
-  const reportsDir = join(dataDir, 'reports')
-  const ledgerPath = join(dataDir, 'usage.jsonl')
-  const rawPath = join(memDir, 'raw.jsonl')
-  const summaryPath = join(memDir, 'summary.md')
-  const pinnedPath = join(memDir, 'pinned.md')
-  const hitsPath = join(memDir, 'hits.json')
-  const statePath = join(dataDir, 'curator.state.json')
-  const nudgePath = join(dataDir, 'nudge.json')
-  const logPath = join(dataDir, 'watchdog.log')
-  for (const d of [dataDir, skillsDir, memDir, reportsDir]) ensureDir(d)
+  const sharedRoot = (cfg.dataDir && String(cfg.dataDir).trim()) ? String(cfg.dataDir).trim() : join(dshHome, 'selfevo')
+  const scopesRoot = join(sharedRoot, 'scopes')
+  const sharedNudgePath = join(sharedRoot, 'nudge.json')
+
+  // 存储根可切换：shared = 主库；scopes/<key> = 某个 QQ 你好友/群聊的独立库
+  let dataDir, skillsDir, memDir, reportsDir, ledgerPath, rawPath, summaryPath, pinnedPath, hitsPath, statePath, nudgePath, logPath, journalPath, reviewPath
+  function bindRoot(root) {
+    dataDir = root
+    skillsDir = join(root, 'skills')
+    memDir = join(root, 'memory')
+    reportsDir = join(root, 'reports')
+    ledgerPath = join(root, 'usage.jsonl')
+    rawPath = join(memDir, 'raw.jsonl')
+    summaryPath = join(memDir, 'summary.md')
+    pinnedPath = join(memDir, 'pinned.md')
+    hitsPath = join(memDir, 'hits.json')
+    statePath = join(root, 'curator.state.json')
+    nudgePath = sharedNudgePath
+    logPath = join(root, 'watchdog.log')
+    journalPath = join(root, 'journal.md')
+    reviewPath = join(root, 'review-queue.json')
+    for (const d of [root, skillsDir, memDir, reportsDir]) ensureDir(d)
+  }
+  bindRoot(sharedRoot)
+
+  const safeNs = s => String(s).replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 80) || 'unknown'
+  function scopeRootFor(ns) {
+    if (!ns || ns === 'shared' || ns === sharedRoot) return sharedRoot
+    if (String(ns).startsWith(scopesRoot)) return ns
+    return join(scopesRoot, safeNs(ns))
+  }
+  function withScope(ns, fn) {
+    const prev = dataDir
+    bindRoot(scopeRootFor(ns))
+    try { return fn() } finally { bindRoot(prev) }
+  }
+
+  // ---------- 作用域解析：主人私聊 / GUI 用主库，陌生人 QQ 会话按 chatId 独立 ----------
+  let aurabotMapCache = { at: 0, mtime: 0, map: new Map() }
+  function socialNamespace(agentId) {
+    if (!cfg.isolateSocialChats || !agentId) return 'shared'
+    const mapPath = (cfg.aurabotSessionsPath && String(cfg.aurabotSessionsPath).trim())
+      ? String(cfg.aurabotSessionsPath).trim()
+      : join(dshHome, 'plugins-data', 'aurabot', 'sessions.json')
+    try {
+      const st = statSync(mapPath)
+      if (now() - aurabotMapCache.at > 5000 || aurabotMapCache.mtime !== st.mtimeMs) {
+        const parsed = readJson(mapPath, {})
+        const map = new Map()
+        for (const [chatId, entry] of Object.entries(parsed.chats || {})) {
+          if (entry && entry.sessionId) map.set(String(entry.sessionId), { chatId: String(chatId), level: String(entry.level || 'social') })
+        }
+        aurabotMapCache = { at: now(), mtime: st.mtimeMs, map }
+      }
+      const hit = aurabotMapCache.map.get(String(agentId))
+      if (hit && hit.level !== 'full') return 'chat-' + safeNs(hit.chatId)
+    } catch { /* 没有 aurabot 映射文件 = 共享主库 */ }
+    return 'shared'
+  }
+  const runScoped = (exec, fn) => withScope(socialNamespace(exec && exec.agent && exec.agent.id), fn)
 
   // 首次运行时把包内 seed 技能复制到用户数据目录（不覆盖已有）
   try {
@@ -398,9 +449,6 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   // ---------- 人脑层：日志 / 复核队列 ----------
-  const journalPath = join(dataDir, 'journal.md')
-  const reviewPath = join(dataDir, 'review-queue.json')
-
   function journal(entry, mood = '') {
     const body = String(entry || '').trim()
     if (!body) throw new Error('entry is required')
@@ -628,7 +676,7 @@ export function apply(ctx, rawConfig = {}) {
     } catch { return '' }
   }
 
-  function curatorTick(force = false) {
+  function tickOne(force = false) {
     const state = readJson(statePath, {})
     const idleMs = now() - (state.lastRunAt || 0)
     if (!force && idleMs < cfg.idleMinutes * 60000) return { skipped: true, idleMinutes: Math.round(idleMs / 60000) }
@@ -637,6 +685,21 @@ export function apply(ctx, rawConfig = {}) {
     const report = healthReport()
     const reportFile = writeDailyReport(report)
     return { ...mem, moved, report, reportFile }
+  }
+
+  function allRoots() {
+    const roots = [sharedRoot]
+    try {
+      for (const d of readdirSync(scopesRoot, { withFileTypes: true })) if (d.isDirectory()) roots.push(join(scopesRoot, d.name))
+    } catch { /* 还没有独立库 */ }
+    return roots
+  }
+
+  function curatorTick(force = false) {
+    const roots = allRoots()
+    const results = roots.map(root => withScope(root, () => tickOne(force)))
+    if (roots.length === 1) return results[0]
+    return { ...results[0], scopes: roots.map((root, i) => ({ root, ...results[i] })) }
   }
 
   let timer
@@ -675,11 +738,13 @@ export function apply(ctx, rawConfig = {}) {
       output: { schema: objectSchema, render: (_a, v) => out(v) },
       async execute(a, exec) {
         clearNudge(exec && exec.agent && exec.agent.id)
-        if (a.op === 'list') return { skills: listSkills(true).map(s => ({ slug: s.slug, status: s.status, description: s.meta?.description || '', updated: s.meta?.updated || '' })) }
-        if (a.op === 'create' || a.op === 'patch') return writeSkill(a)
-        if (a.op === 'pin') return queueReview('pin-skill', { name: slugify(a.name) }, a.note || '模型建议钉住，等人确认')
-        if (a.op === 'feedback') return recordUsage(a.name, a.outcome || 'used', a.note || '')
-        throw new Error(`unknown op ${a.op}`)
+        return runScoped(exec, () => {
+          if (a.op === 'list') return { skills: listSkills(true).map(s => ({ slug: s.slug, status: s.status, description: s.meta?.description || '', updated: s.meta?.updated || '' })) }
+          if (a.op === 'create' || a.op === 'patch') return writeSkill(a)
+          if (a.op === 'pin') return queueReview('pin-skill', { name: slugify(a.name) }, a.note || '模型建议钉住，等人确认')
+          if (a.op === 'feedback') return recordUsage(a.name, a.outcome || 'used', a.note || '')
+          throw new Error(`unknown op ${a.op}`)
+        })
       },
     })
 
@@ -690,9 +755,11 @@ export function apply(ctx, rawConfig = {}) {
       output: { schema: objectSchema, render: (_a, v) => out(v) },
       async execute(a, exec) {
         const key = exec && exec.agent && exec.agent.id
-        const matches = recallSkills(String(a.query || ''), a.k || cfg.maxRecall)
-        if (matches.length) { runtimeFor(key).lastSkillRecallAt = now(); clearNudge(key) }
-        return { matches }
+        return runScoped(exec, () => {
+          const matches = recallSkills(String(a.query || ''), a.k || cfg.maxRecall)
+          if (matches.length) { runtimeFor(key).lastSkillRecallAt = now(); clearNudge(key) }
+          return { matches }
+        })
       },
     })
 
@@ -711,7 +778,7 @@ export function apply(ctx, rawConfig = {}) {
         additionalProperties: false,
       },
       output: { schema: objectSchema, render: (_a, v) => out(v) },
-      async execute(a) { return noteMemory(a.text, a.scope || 'project', a.weight ?? 0.5, a.why || '') },
+      async execute(a, exec) { return runScoped(exec, () => noteMemory(a.text, a.scope || 'project', a.weight ?? 0.5, a.why || '')) },
     })
 
     register({
@@ -719,7 +786,7 @@ export function apply(ctx, rawConfig = {}) {
       description: '在钉住事实 / 摘要 / 原始记忆里检索（可限定 scope）。',
       parameters: { type: 'object', properties: { query: { type: 'string' }, scope: { type: 'string' } }, required: ['query'], additionalProperties: false },
       output: { schema: objectSchema, render: (_a, v) => out(v) },
-      async execute(a) { return { hits: searchMemory(String(a.query || ''), a.scope) } },
+      async execute(a, exec) { return runScoped(exec, () => ({ hits: searchMemory(String(a.query || ''), a.scope) })) },
     })
 
     register({
@@ -727,7 +794,7 @@ export function apply(ctx, rawConfig = {}) {
       description: '写第一人称工作日志：为什么这么做、哪里别扭、下次怎么省事（和技能互补，技能记"怎么做"，日志记"当时怎么想"）。',
       parameters: { type: 'object', properties: { entry: { type: 'string' }, mood: { type: 'string' } }, required: ['entry'], additionalProperties: false },
       output: { schema: objectSchema, render: (_a, v) => out(v) },
-      async execute(a) { return journal(a.entry, a.mood || '') },
+      async execute(a, exec) { return runScoped(exec, () => journal(a.entry, a.mood || '')) },
     })
 
     register({
@@ -735,9 +802,11 @@ export function apply(ctx, rawConfig = {}) {
       description: '人工复核队列：list 查看待办，approve/reject 处理（钉住、归档只有 approve 才生效）。',
       parameters: { type: 'object', properties: { op: { type: 'string', enum: ['list', 'approve', 'reject'] }, index: { type: 'number' } }, required: ['op'], additionalProperties: false },
       output: { schema: objectSchema, render: (_a, v) => out(v) },
-      async execute(a) {
-        if (a.op === 'list') return { items: listReview() }
-        return resolveReview(Number(a.index), a.op === 'approve' ? 'approve' : 'reject')
+      async execute(a, exec) {
+        return runScoped(exec, () => {
+          if (a.op === 'list') return { items: listReview() }
+          return resolveReview(Number(a.index), a.op === 'approve' ? 'approve' : 'reject')
+        })
       },
     })
 
@@ -746,7 +815,7 @@ export function apply(ctx, rawConfig = {}) {
       description: '手动跑一次维护：压缩记忆、生命周期迁移、生成体检报告（默认强制，不等空闲）。',
       parameters: { type: 'object', properties: { force: { type: 'boolean' } }, additionalProperties: false },
       output: { schema: objectSchema, render: (_a, v) => out(v) },
-      async execute(a) { return { tick: curatorTick(a.force !== false), report: healthReport() } },
+      async execute(a) { const tick = curatorTick(a.force !== false); const report = withScope('shared', () => healthReport()); return { tick, report } },
     })
 
     ctx.effect(() => () => { for (const d of disposers) { try { d() } catch { /* gone */ } } })

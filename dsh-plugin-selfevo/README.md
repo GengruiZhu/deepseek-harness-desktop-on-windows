@@ -1,4 +1,4 @@
-# dsh-plugin-selfevo 0.0.3
+# dsh-plugin-selfevo 0.0.4
 
 跨会话**技能库 + 两阶段记忆 + 复核队列 + 看门狗**，给 DeepSeek Harness（DSH）用。独立实现，只用 Node 内置模块。
 
@@ -26,6 +26,13 @@ plugin_manager install_bundle  target=E:\path\to\dsh-plugin-selfevo
 | `journal` | 第一人称工作日志（当时怎么想） |
 | `review_queue` | list / approve / reject：钉住与归档只有 approve 才生效 |
 | `selfevo_maintain` | 手动维护：压缩 + 生命周期迁移 + 体检报告 |
+
+## 0.0.4 变更：陌生人隔离
+
+- 新增 `isolateSocialChats`（默认 `true`）：**aurabot-social（群聊/陌生人）的每个 QQ 会话各用一份独立技能+记忆库**，落在 `<dataDir>/scopes/chat-<chatId>/`，与主库（GUI、主人私聊、子智能体）互不可见。
+- 映射来源：`~/.dsh/plugins-data/aurabot/sessions.json`（`chatId → sessionId → level`）；可用 `aurabotSessionsPath` 覆盖。`level === 'full'`（主人私聊）与未登记会话走主库。
+- `selfevo_maintain` 与 30 分钟 curator 会遍历主库 + 所有 scopes：各自压缩记忆、迁移生命周期、写当日体检报告。
+- 关闭隔离：`isolateSocialChats: false` 恢复"所有人共用一份库"。
 
 ## 0.0.3 变更
 
