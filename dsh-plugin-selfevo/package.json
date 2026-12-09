@@ -1,0 +1,26 @@
+{
+  "name": "dsh-plugin-selfevo",
+  "version": "0.0.2",
+  "type": "module",
+  "description": "Self-evolving skills + two-stage memory + watchdog for DeepSeek Harness (independent implementation)",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "skills",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "license": "MIT"
+}

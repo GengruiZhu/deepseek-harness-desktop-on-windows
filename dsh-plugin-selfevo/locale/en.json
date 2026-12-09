@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "SelfEvo",
+    "description": "Cross-session skills, two-stage memory, a human review queue and a watchdog: distill reusable flows into skills, compact notes into summaries, and nudge the model when it should write one.",
+    "detail": "docs/DETAIL.md"
+  }
+}

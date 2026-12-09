@@ -1,0 +1,22 @@
+- insert:
+    - id: selfevo
+      name: dsh-plugin-selfevo
+      config:
+        # 技能库 / 记忆 / 日志 / 复核队列 / 体检报告都落在这里；留空 = ~/.dsh/selfevo
+        dataDir: ''
+        # 看门狗的空闲阈值（分钟）：空闲超过它才自动整理
+        idleMinutes: 120
+        # 生命周期：14 天未更新转 stale；30 天提归档（排队等人 approve）
+        staleAfterDays: 14
+        archiveAfterDays: 30
+        # turn/end 判定：工具调用 ≥ N 次且本轮没 recall 过技能 → 提示写技能
+        nudgeAfterToolCalls: 8
+        # nudge 在系统提示里保留的时长（分钟）
+        nudgeTtlMinutes: 30
+        # 循环检测：同一 tool+参数 连续 N 次 → 提示换策略
+        loopRepeatThreshold: 3
+        # 慢调用阈值（毫秒）
+        longCallMs: 600000
+        # 每日体检报告（dataDir/reports/YYYY-MM-DD.md）
+        dailyReport: true
+        reportKeepDays: 14

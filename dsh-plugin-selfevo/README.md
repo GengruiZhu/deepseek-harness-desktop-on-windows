@@ -1,0 +1,62 @@
+# dsh-plugin-selfevo 0.0.2
+
+跨会话**技能库 + 两阶段记忆 + 复核队列 + 看门狗**，给 DeepSeek Harness（DSH）用。独立实现，只用 Node 内置模块。
+
+## 安装
+
+标准 bundle（`package.json` 的 `dsh.bundle.patch` + `cordis.patch.yml` 的 `insert id:selfevo`）。
+
+```powershell
+# 方式 A：npm
+dsh plugin --profile desktop add dsh-plugin-selfevo
+
+# 方式 B：本地目录（GUI 插件管理器）
+plugin_manager install_bundle  target=E:\path\to\dsh-plugin-selfevo
+```
+
+装完重载即生效；数据默认落 `~/.dsh/selfevo/`（`DSH_HOME` 优先，可用 `dataDir` 覆盖）。
+
+## 工具（7 个）
+
+| 工具 | 作用 |
+|---|---|
+| `skill_manage` | create / patch / list / pin（提请钉住）/ feedback（success/fail/used 推进状态） |
+| `skill_recall` | 关键词打分检索（0.6 关键词 + 0.2 使用频率 + 0.2 新近度，pinned +0.1） |
+| `memory_note` / `memory_search` | 追加长期事实 / 检索（raw + summary + pinned，命中强化） |
+| `journal` | 第一人称工作日志（当时怎么想） |
+| `review_queue` | list / approve / reject：钉住与归档只有 approve 才生效 |
+| `selfevo_maintain` | 手动维护：压缩 + 生命周期迁移 + 体检报告 |
+
+## 四层结构
+
+- **L1 技能**：`<dataDir>/skills/<slug>/SKILL.md` + `usage.jsonl` 台账；状态 `draft → active → stale → archived`，`pinned` 永不归档；归档只改名 `.archived`。
+- **L2 记忆**：`memory/raw.jsonl` 只追加、sha1 去重；`summary.md` 按"已消费字节"幂等压缩（不丢）；`pinned.md` 人工钉住；`hits.json` 命中强化。
+- **L3 事件**：真实 `ctx.on('session/event')` —— `tool/call`（计时/循环检测）、`tool/result`（成败/慢调用）、`turn/end`（nudge 判定）；nudge 经 `systemPrompt` 动态上下文真正送达模型。
+- **L4 看门狗**：每 30 分钟（空闲超阈值才动手）压缩记忆、迁移生命周期、写 `reports/YYYY-MM-DD.md` 体检报告。
+
+## 与《Super-agent 设计探索》的五模块对应
+
+| 文章模块 | 本插件 |
+|---|---|
+| 双层架构（Router / Worker） | Worker = 现有会话；插件只做最薄 Router：叫醒（nudge）、召回时选技能，不接管执行 |
+| 事件驱动（过滤→路由→上下文→提前行动） | 三个 session 事件做过滤；召回打分做路由；nudge 动态注入做上下文重组；循环/慢调用即时提示换策略 |
+| 面向人的交互 | review_queue：钉住/归档必须人 approve；journal 保留"当时怎么想" |
+| 计算 / 状态 / 环境分离 | 状态全在 dataDir，可备份可重建；技能纯文本 |
+| Watchdog | 惰性 curator + 循环检测 + 慢调用记录 + 每日体检报告 |
+
+## 配置（cordis.patch.yml）
+
+`dataDir`（默认 `~/.dsh/selfevo`）、`idleMinutes`、`staleAfterDays`、`archiveAfterDays`、`nudgeAfterToolCalls`、`nudgeTtlMinutes`、`loopRepeatThreshold`、`longCallMs`、`dailyReport`、`reportKeepDays`。
+
+## 自测
+
+```powershell
+node selftest.mjs   # 26/26：工具、状态机、记忆、事件、nudge、强化、日报
+```
+
+## 限制
+
+- 不做向量检索（关键词 + 权重），中文按滑动 2-gram。
+- 不自动删除任何内容；记忆只追加。
+- nudge 是提示不是强制，TTL 见配置。
+- 审批（本插件 review_queue）之外，DSH 自身工具审批策略不受影响。
