@@ -32,7 +32,7 @@ const ctx = {
 apply(ctx, { longCallMs: 5, archiveAfterDays: 0, nudgeAfterToolCalls: 8 })
 const dataDir = join(home, 'selfevo')
 const byName = Object.fromEntries(tools)
-check('7 tools registered', tools.size === 7, [...tools.keys()])
+check('11 tools registered', tools.size === 11 && ['kb_search','kb_list','kb_add_file','kb_ingest'].every(n => tools.has(n)), [...tools.keys()])
 check('systemPrompt section + context registered', sections.length === 1 && contexts.length === 1, { sections: sections.length, contexts: contexts.length })
 check('systemPrompt section mentions selfevo', String(sections[0]?.text).includes('selfevo'))
 check('session/event handler registered', eventHandlers.length === 1)
@@ -159,6 +159,39 @@ check('default dataDir under DSH_HOME (not package)', dataDir === (apply.lastDat
     { agent: { id: 'sess-owner' } },
   )
   check('owner (full) session writes into shared root', !String(ownerCreate.path).includes('scopes'), ownerCreate.path)
+
+  // 8.7 知识库：对话自动导入 + 文件存入 + 隔离 + 主人查询
+  const chatlogDir = join(home, 'plugins-data', 'aurabot', 'chatlog')
+  mkdirSync(chatlogDir, { recursive: true })
+  writeFileSync(join(chatlogDir, '2026-12-09.jsonl'), [
+    { t: 1000, chatId: 'private:222', who: '易先生', uid: '222', text: '我家在重庆，种水稻的' },
+    { t: 2000, chatId: 'private:222', who: 'bot', text: '记下了，重庆水稻' },
+    { t: 1500, chatId: 'private:111', who: '主人', uid: '111', text: '主库的话' },
+  ].map(o => JSON.stringify(o)).join('\n') + '\n', 'utf8')
+
+  const ingested = await byName.kb_ingest.execute({}, { agent: { id: 'sess-stranger' } })
+  check('kb_ingest imports chatlog dialogue', ingested.imported === 2, ingested)
+  const strangerKb = await byName.kb_list.execute({}, { agent: { id: 'sess-stranger' } })
+  check('stranger kb shows imported dialogue', strangerKb.scope.dialogueLines === 2, strangerKb.scope)
+  const strangerHit = await byName.kb_search.execute({ query: '重庆' }, { agent: { id: 'sess-stranger' } })
+  check('stranger kb search finds own dialogue', strangerHit.hits.some(h => h.kind === 'dialogue'), strangerHit.hits)
+  const sharedHit = await byName.kb_search.execute({ query: '重庆' })
+  check('shared kb does not see stranger dialogue', !sharedHit.hits.some(h => h.kind === 'dialogue'), sharedHit.hits)
+  const ownerHit = await byName.kb_search.execute({ query: '重庆', chat: 'private:222' })
+  check('owner can query a specific chat kb', ownerHit.hits.some(h => h.kind === 'dialogue'), ownerHit.hits)
+
+  const kbSrc = join(home, 'rice.txt')
+  writeFileSync(kbSrc, '水稻 基因组 组装 流程 notes', 'utf8')
+  const added = await byName.kb_add_file.execute({ path: kbSrc, note: '易先生发的水稻笔记' }, { agent: { id: 'sess-stranger' } })
+  check('kb_add_file stores under stranger scope', String(added.stored).includes('scopes') && String(added.stored).includes('private_222'), added.stored)
+  const fileHit = await byName.kb_search.execute({ query: '水稻 基因组' }, { agent: { id: 'sess-stranger' } })
+  check('stranger kb search finds stored file text', fileHit.hits.some(h => h.kind === 'file'), fileHit.hits)
+  const sharedFileHit = await byName.kb_search.execute({ query: '水稻 基因组' })
+  check('shared kb does not see stranger file', !sharedFileHit.hits.some(h => h.kind === 'file'), sharedFileHit.hits)
+  const ownerFileHit = await byName.kb_search.execute({ query: '水稻 基因组', chat: 'private:222' })
+  check('owner can search stranger kb files', ownerFileHit.hits.some(h => h.kind === 'file'), ownerFileHit.hits)
+  const listAll = await byName.kb_list.execute({})
+  check('shared kb_list lists chats', Array.isArray(listAll.chats) && listAll.chats.length === 2, listAll.chats)
 
   // 9. 清理
   for (const d of disposers) { try { d() } catch { /* ignore */ } }

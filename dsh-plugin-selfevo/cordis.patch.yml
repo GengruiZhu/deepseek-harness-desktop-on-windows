@@ -21,6 +21,13 @@
         isolateSocialChats: true
         # aurabot 的 chatId↔sessionId 映射；留空 = ~/.dsh/plugins-data/aurabot/sessions.json
         aurabotSessionsPath: ''
+        # 知识库（每个陌生人 QQ 会话一份）：对话存档 + 文件
+        kbEnabled: true
+        # aurabot 聊天记录目录（自动导入对话）；留空 = ~/.dsh/plugins-data/aurabot/chatlog
+        aurabotChatlogDir: ''
+        # 知识库单文件上限（MB）与文本抽取上限（KB）
+        kbMaxFileMB: 20
+        kbTextExtractKB: 512
         # 每日体检报告（dataDir/reports/YYYY-MM-DD.md）
         dailyReport: true
         reportKeepDays: 14

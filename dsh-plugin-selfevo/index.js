@@ -14,7 +14,9 @@ import {
   existsSync, mkdirSync, readFileSync, readdirSync, appendFileSync, writeFileSync,
   renameSync, statSync, copyFileSync, unlinkSync,
 } from 'node:fs'
-import { join, dirname } from 'node:path'
+import { join, dirname, basename } from 'node:path'
+import { get as httpsGet } from 'node:https'
+import { get as httpGet } from 'node:http'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
@@ -42,6 +44,13 @@ const DEFAULTS = {
   isolateSocialChats: true,
   // aurabot 的 chatId↔sessionId 映射文件；留空 = ~/.dsh/plugins-data/aurabot/sessions.json
   aurabotSessionsPath: '',
+  // 每个陌生人 QQ 会话的知识库（聊天/提问存档 + 文件）
+  kbEnabled: true,
+  // aurabot 聊天记录目录（自动导入对话用）；留空 = ~/.dsh/plugins-data/aurabot/chatlog
+  aurabotChatlogDir: '',
+  // 知识库单文件上限（MB）与文本抽取上限（KB）
+  kbMaxFileMB: 20,
+  kbTextExtractKB: 512,
 }
 
 const STATUS = { draft: 'draft', active: 'active', stale: 'stale', archived: 'archived', pinned: 'pinned' }
@@ -54,6 +63,8 @@ const GUIDANCE = [
   '- 值得长期记住的项目事实/约定 → memory_note（带 weight 与 why）。',
   '- 复盘"当时为什么这么决定" → journal，写给以后的自己。',
   '- 待你拍板的钉住/归档在 review_queue list；模型只能建议，approve 才生效。',
+  '- 好友发来的文件：拿到本机路径或下载地址后用 kb_add_file 存进他的知识库；聊天记录会自动进 kb。',
+  '- 想翻某个好友说过什么/发过什么：kb_search；主人侧在 shared 会话用 chat 参数指定 chatId（kb_list 可看清单）。',
 ].join('\n')
 
 const now = () => Date.now()
@@ -133,7 +144,7 @@ export function apply(ctx, rawConfig = {}) {
   const sharedNudgePath = join(sharedRoot, 'nudge.json')
 
   // 存储根可切换：shared = 主库；scopes/<key> = 某个 QQ 你好友/群聊的独立库
-  let dataDir, skillsDir, memDir, reportsDir, ledgerPath, rawPath, summaryPath, pinnedPath, hitsPath, statePath, nudgePath, logPath, journalPath, reviewPath
+  let dataDir, skillsDir, memDir, reportsDir, ledgerPath, rawPath, summaryPath, pinnedPath, hitsPath, statePath, nudgePath, logPath, journalPath, reviewPath, kbDir, kbDialogue, kbIndex, kbState, kbFilesDir
   function bindRoot(root) {
     dataDir = root
     skillsDir = join(root, 'skills')
@@ -149,7 +160,12 @@ export function apply(ctx, rawConfig = {}) {
     logPath = join(root, 'watchdog.log')
     journalPath = join(root, 'journal.md')
     reviewPath = join(root, 'review-queue.json')
-    for (const d of [root, skillsDir, memDir, reportsDir]) ensureDir(d)
+    kbDir = join(root, 'kb')
+    kbDialogue = join(kbDir, 'dialogue.jsonl')
+    kbIndex = join(kbDir, 'files.jsonl')
+    kbState = join(kbDir, 'ingest.state.json')
+    kbFilesDir = join(kbDir, 'files')
+    for (const d of [root, skillsDir, memDir, reportsDir, kbDir, kbFilesDir]) ensureDir(d)
   }
   bindRoot(sharedRoot)
 
@@ -167,8 +183,8 @@ export function apply(ctx, rawConfig = {}) {
 
   // ---------- 作用域解析：主人私聊 / GUI 用主库，陌生人 QQ 会话按 chatId 独立 ----------
   let aurabotMapCache = { at: 0, mtime: 0, map: new Map() }
-  function socialNamespace(agentId) {
-    if (!cfg.isolateSocialChats || !agentId) return 'shared'
+  function socialScope(agentId) {
+    if (!cfg.isolateSocialChats || !agentId) return { ns: 'shared' }
     const mapPath = (cfg.aurabotSessionsPath && String(cfg.aurabotSessionsPath).trim())
       ? String(cfg.aurabotSessionsPath).trim()
       : join(dshHome, 'plugins-data', 'aurabot', 'sessions.json')
@@ -178,16 +194,29 @@ export function apply(ctx, rawConfig = {}) {
         const parsed = readJson(mapPath, {})
         const map = new Map()
         for (const [chatId, entry] of Object.entries(parsed.chats || {})) {
-          if (entry && entry.sessionId) map.set(String(entry.sessionId), { chatId: String(chatId), level: String(entry.level || 'social') })
+          if (entry && entry.sessionId) map.set(String(entry.sessionId), { chatId: String(chatId), level: String(entry.level || 'social'), title: String(entry.title || '') })
         }
         aurabotMapCache = { at: now(), mtime: st.mtimeMs, map }
       }
       const hit = aurabotMapCache.map.get(String(agentId))
-      if (hit && hit.level !== 'full') return 'chat-' + safeNs(hit.chatId)
+      if (hit && hit.level !== 'full') return { ns: 'chat-' + safeNs(hit.chatId), chatId: hit.chatId, title: hit.title, level: hit.level }
     } catch { /* 没有 aurabot 映射文件 = 共享主库 */ }
-    return 'shared'
+    return { ns: 'shared' }
   }
-  const runScoped = (exec, fn) => withScope(socialNamespace(exec && exec.agent && exec.agent.id), fn)
+
+  const runScoped = (exec, fn) => {
+    const sc = socialScope(exec && exec.agent && exec.agent.id)
+    return withScope(sc.ns, () => {
+      if (sc.chatId) {
+        try {
+          const info = join(dataDir, 'kb', 'chat.json')
+          if (!existsSync(info)) writeJson(info, { chatId: sc.chatId, title: sc.title || '' })
+          maybeImportDialogue(sc.chatId)
+        } catch { /* 知识库初始化失败不影响工具 */ }
+      }
+      return fn()
+    })
+  }
 
   // 首次运行时把包内 seed 技能复制到用户数据目录（不覆盖已有）
   try {
@@ -446,6 +475,157 @@ export function apply(ctx, rawConfig = {}) {
     })
     if (dirty) writeJson(hitsPath, hitsMap)
     return updated
+  }
+
+  // ---------- 知识库（每个陌生人 QQ 会话一份；主人可在 shared 会话按 chat 查询） ----------
+  const kbImportAt = new Map()
+
+  function chatlogDir() {
+    return (cfg.aurabotChatlogDir && String(cfg.aurabotChatlogDir).trim())
+      ? String(cfg.aurabotChatlogDir).trim()
+      : join(dshHome, 'plugins-data', 'aurabot', 'chatlog')
+  }
+
+  function importDialogue(chatId) {
+    if (!cfg.kbEnabled || !chatId) return { imported: 0 }
+    const dir = chatlogDir()
+    let files = []
+    try { files = readdirSync(dir).filter(f => f.endsWith('.jsonl')).sort() } catch { return { imported: 0 } }
+    const state = readJson(kbState, { lastT: 0 })
+    let added = 0
+    let maxT = Number(state.lastT) || 0
+    for (const f of files) {
+      const text = readText(join(dir, f), '')
+      if (!text) continue
+      for (const line of text.split('\n')) {
+        if (!line) continue
+        let o
+        try { o = JSON.parse(line) } catch { continue }
+        if (String(o.chatId) !== String(chatId)) continue
+        const t = Number(o.t) || 0
+        if (t <= (Number(state.lastT) || 0)) continue
+        appendFileSync(kbDialogue, JSON.stringify({ at: t, who: String(o.who || ''), uid: String(o.uid || ''), text: String(o.text || '').slice(0, 4000) }) + '\n')
+        added += 1
+        if (t > maxT) maxT = t
+      }
+    }
+    if (added) writeJson(kbState, { lastT: maxT, updatedAt: now() })
+    return { imported: added }
+  }
+
+  function maybeImportDialogue(chatId) {
+    const last = kbImportAt.get(chatId) || 0
+    if (now() - last < 15000) return
+    kbImportAt.set(chatId, now())
+    try { importDialogue(chatId) } catch { /* ignore */ }
+  }
+
+  function kbInfo() { return readJson(join(dataDir, 'kb', 'chat.json'), {}) }
+  function currentChatId() { return String(kbInfo().chatId || '') }
+
+  function kbChats() {
+    const mapPath = (cfg.aurabotSessionsPath && String(cfg.aurabotSessionsPath).trim())
+      ? String(cfg.aurabotSessionsPath).trim()
+      : join(dshHome, 'plugins-data', 'aurabot', 'sessions.json')
+    const parsed = readJson(mapPath, {})
+    return Object.entries(parsed.chats || {}).map(([chatId, e]) => ({
+      chatId: String(chatId),
+      title: String((e && e.title) || ''),
+      level: String((e && e.level) || 'social'),
+      sessionId: String((e && e.sessionId) || ''),
+    }))
+  }
+
+  function kbSearchLocal(query, k) {
+    const q = tokenize(query)
+    if (!q.size) return []
+    const out = []
+    for (const line of readText(kbDialogue, '').split('\n').filter(Boolean).slice(-4000)) {
+      try {
+        const o = JSON.parse(line)
+        const s = scoreText(q, o.text)
+        if (s > 0) out.push({ kind: 'dialogue', at: o.at, who: o.who, score: Number(s.toFixed(3)), text: String(o.text).slice(0, 400) })
+      } catch { /* ignore */ }
+    }
+    for (const line of readText(kbIndex, '').split('\n').filter(Boolean)) {
+      try {
+        const o = JSON.parse(line)
+        const s = scoreText(q, `${o.name || ''} ${o.note || ''} ${o.text || ''}`)
+        if (s > 0) out.push({ kind: 'file', at: o.at, name: o.name, score: Number(s.toFixed(3)), size: o.size, note: o.note || '', excerpt: String(o.text || '').slice(0, 300), stored: o.stored })
+      } catch { /* ignore */ }
+    }
+    return out.sort((a, b) => b.score - a.score).slice(0, Math.max(1, Math.min(Number(k) || 10, 50)))
+  }
+
+  function kbSummary() {
+    const info = kbInfo()
+    const lines = readText(kbDialogue, '').split('\n').filter(Boolean).length
+    const files = readText(kbIndex, '').split('\n').filter(Boolean).map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+    return {
+      chat: info.chatId || 'shared',
+      title: info.title || (info.chatId ? '' : '主库'),
+      dialogueLines: lines,
+      files: files.length,
+      recentFiles: files.slice(-10).map(f => ({ at: f.at, name: f.name, size: f.size, note: f.note || '' })),
+    }
+  }
+
+  async function fetchToBuffer(url) {
+    const maxBytes = Math.max(1, Number(cfg.kbMaxFileMB) || 20) * 1024 * 1024
+    const visit = (u, hops) => new Promise((resolve, reject) => {
+      if (hops > 3) return reject(new Error('too many redirects'))
+      let mod
+      try { mod = new URL(u).protocol === 'http:' ? httpGet : httpsGet } catch { return reject(new Error('bad url')) }
+      const req = mod(u, res => {
+        const code = res.statusCode || 0
+        if (code >= 300 && code < 400 && res.headers.location) {
+          res.resume()
+          return resolve(visit(new URL(res.headers.location, u).toString(), hops + 1))
+        }
+        if (code !== 200) { res.resume(); return reject(new Error(`HTTP ${code}`)) }
+        const chunks = []
+        let size = 0
+        res.on('data', c => {
+          size += c.length
+          if (size > maxBytes) { req.destroy(new Error('too large')) } else chunks.push(c)
+        })
+        res.on('end', () => resolve(Buffer.concat(chunks)))
+        res.on('error', reject)
+      })
+      req.on('error', reject)
+      req.setTimeout(30000, () => req.destroy(new Error('timeout')))
+    })
+    return visit(url, 0)
+  }
+
+  async function kbAddFile(src, note, root) {
+    if (!cfg.kbEnabled) throw new Error('knowledge base disabled')
+    const raw = String(src || '').trim()
+    if (!raw) throw new Error('path is required')
+    let buf
+    let name
+    if (/^https?:\/\//i.test(raw)) {
+      buf = await fetchToBuffer(raw)
+      try { name = decodeURIComponent(new URL(raw).pathname.split('/').filter(Boolean).pop() || 'download') } catch { name = 'download' }
+    } else {
+      if (!existsSync(raw)) throw new Error(`file not found: ${raw}`)
+      buf = readFileSync(raw)
+      name = basename(raw)
+    }
+    const maxBytes = Math.max(1, Number(cfg.kbMaxFileMB) || 20) * 1024 * 1024
+    if (buf.length > maxBytes) throw new Error('file too large')
+    const h = createHash('sha1').update(buf).digest('hex')
+    const safe = String(name).replace(/[^\w.\-\u4e00-\u9fa5]+/g, '_').slice(0, 80) || 'file'
+    const filesDir = join(root, 'kb', 'files')
+    ensureDir(filesDir)
+    const stored = join(filesDir, `${h.slice(0, 12)}-${safe}`)
+    writeFileSync(stored, buf)
+    let text = ''
+    if (/\.(txt|md|markdown|json|csv|tsv|log|yml|yaml)$/i.test(name) && buf.length <= (Number(cfg.kbTextExtractKB) || 512) * 1024) {
+      text = buf.toString('utf8').slice(0, 20000)
+    }
+    appendFileSync(join(root, 'kb', 'files.jsonl'), JSON.stringify({ at: now(), name: String(name), size: buf.length, sha1: h, stored, note: String(note || '').slice(0, 300), text }) + '\n')
+    return { name: String(name), size: buf.length, sha1: h, stored, note: String(note || ''), textChars: text.length }
   }
 
   // ---------- 人脑层：日志 / 复核队列 ----------
@@ -816,6 +996,70 @@ export function apply(ctx, rawConfig = {}) {
       parameters: { type: 'object', properties: { force: { type: 'boolean' } }, additionalProperties: false },
       output: { schema: objectSchema, render: (_a, v) => out(v) },
       async execute(a) { const tick = curatorTick(a.force !== false); const report = withScope('shared', () => healthReport()); return { tick, report } },
+    })
+
+    register({
+      name: 'kb_search',
+      description: '检索知识库：对话存档 + 文件（文件名/备注/文本内容）。陌生人会话只能查自己的库；主库会话可用 chat 指定某个 QQ 好友。',
+      parameters: { type: 'object', properties: { query: { type: 'string' }, chat: { type: 'string', description: 'chatId，如 private:4797781；仅主库会话有效' }, k: { type: 'number' } }, required: ['query'], additionalProperties: false },
+      output: { schema: objectSchema, render: (_a, v) => out(v) },
+      async execute(a, exec) {
+        return runScoped(exec, () => {
+          const own = currentChatId()
+          const wanted = own ? '' : String(a.chat || '').trim()
+          const run = () => {
+            if (!own && wanted) importDialogue(wanted)
+            return { hits: kbSearchLocal(String(a.query || ''), a.k) }
+          }
+          return wanted ? withScope('chat-' + safeNs(wanted), run) : run()
+        })
+      },
+    })
+
+    register({
+      name: 'kb_list',
+      description: '查看知识库概况（对话条数、文件数、最近文件）。主库会话可列出所有 QQ 好友/群；用 chat 只看某一个。',
+      parameters: { type: 'object', properties: { chat: { type: 'string' } }, additionalProperties: false },
+      output: { schema: objectSchema, render: (_a, v) => out(v) },
+      async execute(a, exec) {
+        return runScoped(exec, () => {
+          const own = currentChatId()
+          if (own) return { scope: kbSummary() }
+          const wanted = String(a.chat || '').trim()
+          if (wanted) return { scope: withScope('chat-' + safeNs(wanted), () => kbSummary()) }
+          return { scope: kbSummary(), chats: kbChats() }
+        })
+      },
+    })
+
+    register({
+      name: 'kb_add_file',
+      description: '把好友发来的文件存进他的知识库（本机路径或 http/https 地址）。陌生人会话自动存进自己的库；主库会话可用 chat 指定。',
+      parameters: { type: 'object', properties: { path: { type: 'string', description: '本机绝对路径或下载地址' }, note: { type: 'string' }, chat: { type: 'string' } }, required: ['path'], additionalProperties: false },
+      output: { schema: objectSchema, render: (_a, v) => out(v) },
+      async execute(a, exec) {
+        return runScoped(exec, () => {
+          const own = currentChatId()
+          const wanted = own ? '' : String(a.chat || '').trim()
+          const root = wanted ? scopeRootFor('chat-' + safeNs(wanted)) : dataDir
+          return kbAddFile(a.path, a.note || '', root)
+        })
+      },
+    })
+
+    register({
+      name: 'kb_ingest',
+      description: '把 aurabot 聊天记录里该好友的对话增量导入知识库（通常自动发生，这里可手动强制）。',
+      parameters: { type: 'object', properties: { chat: { type: 'string' } }, additionalProperties: false },
+      output: { schema: objectSchema, render: (_a, v) => out(v) },
+      async execute(a, exec) {
+        return runScoped(exec, () => {
+          const own = currentChatId()
+          const wanted = own || String(a.chat || '').trim()
+          if (!wanted) return { imported: 0, reason: 'not a QQ chat scope; specify chat' }
+          return importDialogue(wanted)
+        })
+      },
     })
 
     ctx.effect(() => () => { for (const d of disposers) { try { d() } catch { /* gone */ } } })

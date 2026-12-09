@@ -20,6 +20,7 @@
 | `journal` | 第一人称工作日志（当时怎么想） |
 | `review_queue` | list / approve / reject：钉住与归档只有 approve 才生效 |
 | `selfevo_maintain` | 手动跑维护：压缩 + 迁移 + 体检报告 |
+| `kb_search` / `kb_list` / `kb_add_file` / `kb_ingest` | 知识库：检索/概况/入库文件/导入对话 |
 
 ## 数据位置
 
@@ -30,6 +31,7 @@ selfevo/
 ├── scopes/chat-<chatId>/   ← 陌生人 QQ 会话的独立库（isolateSocialChats）
 ├── skills/<slug>/SKILL.md
 ├── usage.jsonl
+├── kb/{dialogue.jsonl,files.jsonl,chat.json,files/}   ← 知识库（每个好友/群一份）
 ├── memory/{raw.jsonl,summary.md,pinned.md}
 ├── journal.md
 ├── review-queue.json
@@ -43,7 +45,7 @@ selfevo/
 
 ## 配置（cordis.patch.yml）
 
-`dataDir` / `idleMinutes` / `staleAfterDays` / `archiveAfterDays` / `nudgeAfterToolCalls` / `nudgeTtlMinutes` / `loopRepeatThreshold` / `longCallMs` / `dailyReport` / `reportKeepDays` / `isolateSocialChats` / `aurabotSessionsPath`。
+`dataDir` / `idleMinutes` / `staleAfterDays` / `archiveAfterDays` / `nudgeAfterToolCalls` / `nudgeTtlMinutes` / `loopRepeatThreshold` / `longCallMs` / `dailyReport` / `reportKeepDays` / `isolateSocialChats` / `aurabotSessionsPath` / `kbEnabled` / `aurabotChatlogDir` / `kbMaxFileMB` / `kbTextExtractKB`。
 
 ## 与《Super-agent 设计探索》的对应
 

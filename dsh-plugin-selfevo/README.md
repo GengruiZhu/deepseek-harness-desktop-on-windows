@@ -16,7 +16,7 @@ plugin_manager install_bundle  target=E:\path\to\dsh-plugin-selfevo
 
 装完重载即生效；数据默认落 `~/.dsh/selfevo/`（`DSH_HOME` 优先，可用 `dataDir` 覆盖）。
 
-## 工具（7 个）
+## 工具（11 个）
 
 | 工具 | 作用 |
 |---|---|
@@ -26,6 +26,9 @@ plugin_manager install_bundle  target=E:\path\to\dsh-plugin-selfevo
 | `journal` | 第一人称工作日志（当时怎么想） |
 | `review_queue` | list / approve / reject：钉住与归档只有 approve 才生效 |
 | `selfevo_maintain` | 手动维护：压缩 + 生命周期迁移 + 体检报告 |
+| `kb_search` / `kb_list` | 知识库检索 / 概况（对话 + 文件；主人可用 chat 指定好友） |
+| `kb_add_file` | 把好友发来的文件存进他的知识库（路径或 URL） |
+| `kb_ingest` | 手动把聊天记录增量导入知识库 |
 
 ## 0.0.4 变更：陌生人隔离
 
@@ -33,6 +36,19 @@ plugin_manager install_bundle  target=E:\path\to\dsh-plugin-selfevo
 - 映射来源：`~/.dsh/plugins-data/aurabot/sessions.json`（`chatId → sessionId → level`）；可用 `aurabotSessionsPath` 覆盖。`level === 'full'`（主人私聊）与未登记会话走主库。
 - `selfevo_maintain` 与 30 分钟 curator 会遍历主库 + 所有 scopes：各自压缩记忆、迁移生命周期、写当日体检报告。
 - 关闭隔离：`isolateSocialChats: false` 恢复"所有人共用一份库"。
+
+## 0.0.4 变更：陌生人隔离 + 每个好友的知识库
+
+**隔离**：
+- 新增 `isolateSocialChats`（默认 `true`）：aurabot-social 的每个 QQ 会话各用一份独立技能+记忆库，落在 `<dataDir>/scopes/chat-<chatId>/`，与主库（GUI、主人私聊、子智能体）互不可见。
+- 映射来源：`~/.dsh/plugins-data/aurabot/sessions.json`（`chatId → sessionId → level`），可用 `aurabotSessionsPath` 覆盖。`level === "full"`（主人私聊）与未登记会话走主库。
+
+**知识库（KB）**：
+- 每个陌生人 QQ 会话一份 `<dataDir>/scopes/chat-<chatId>/kb/`：`dialogue.jsonl`（对话/提问存档）、`files.jsonl`（文件清单）、`files/`（实际文件）、`chat.json`（chatId + 昵称）。
+- 对话自动导入：从 aurabot `chatlog/*.jsonl` 增量同步（按 `chatId` 过滤，`kb/ingest.state.json` 记水位，不重复）。
+- 文件入库：`kb_add_file` 接受本机路径或 http(s) 地址（≤ `kbMaxFileMB`），文本类文件会抽取正文参与检索。好友发的 QQ 文件需要先由机器人用 `qq_api_call`（如 `get_group_file_url` / `get_private_file_url`）取到下载地址，再 `kb_add_file`；图片/语音不走 KB。
+- 检索：`kb_search`（对话 + 文件名/备注/正文，关键词打分）；`kb_list` 看概况；`kb_ingest` 手动强制同步。
+- 主人视角：在主库（GUI/主人私聊）调 `kb_list` 能看到全部好友/群清单，`kb_search`/`kb_list` 带 `chat`（如 `private:4797781`）可查某个好友的知识库；陌生人会话只能查自己的。
 
 ## 0.0.3 变更
 
