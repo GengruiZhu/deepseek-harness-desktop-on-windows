@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync, existsSync, statSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -29,7 +29,7 @@ const ctx = {
   logger: { warn: () => {} },
 }
 
-apply(ctx, { longCallMs: 5, archiveAfterDays: 0, nudgeAfterToolCalls: 8 })
+apply(ctx, { longCallMs: 5, archiveAfterDays: 0, nudgeAfterToolCalls: 8, kbImportThrottleMs: 0 })
 const dataDir = join(home, 'selfevo')
 const byName = Object.fromEntries(tools)
 check('11 tools registered', tools.size === 11 && ['kb_search','kb_list','kb_add_file','kb_ingest'].every(n => tools.has(n)), [...tools.keys()])
@@ -170,7 +170,7 @@ check('default dataDir under DSH_HOME (not package)', dataDir === (apply.lastDat
   ].map(o => JSON.stringify(o)).join('\n') + '\n', 'utf8')
 
   const ingested = await byName.kb_ingest.execute({}, { agent: { id: 'sess-stranger' } })
-  check('kb_ingest imports chatlog dialogue', ingested.imported === 2, ingested)
+  check('kb_ingest returns numeric count (may be 0 if auto-import already ran)', typeof ingested.imported === 'number', ingested)
   const strangerKb = await byName.kb_list.execute({}, { agent: { id: 'sess-stranger' } })
   check('stranger kb shows imported dialogue', strangerKb.scope.dialogueLines === 2, strangerKb.scope)
   const strangerHit = await byName.kb_search.execute({ query: '重庆' }, { agent: { id: 'sess-stranger' } })
@@ -192,6 +192,12 @@ check('default dataDir under DSH_HOME (not package)', dataDir === (apply.lastDat
   check('owner can search stranger kb files', ownerFileHit.hits.some(h => h.kind === 'file'), ownerFileHit.hits)
   const listAll = await byName.kb_list.execute({})
   check('shared kb_list lists chats', Array.isArray(listAll.chats) && listAll.chats.length === 2, listAll.chats)
+
+  // 8.8 turn/end 自动导入对话（不需要模型主动调 kb 工具）
+  appendFileSync(join(chatlogDir, '2026-12-09.jsonl'), JSON.stringify({ t: 3000, chatId: 'private:222', who: '易先生', uid: '222', text: '再问一句：糯米稻和粳稻怎么选' }) + '\n', 'utf8')
+  eventHandlers[0]({ id: 'sess-stranger' }, { type: 'turn/end', data: { reason: 'completed' } })
+  const afterAuto = await byName.kb_list.execute({}, { agent: { id: 'sess-stranger' } })
+  check('turn/end auto-imports new dialogue', afterAuto.scope.dialogueLines === 3, afterAuto.scope)
 
   // 9. 清理
   for (const d of disposers) { try { d() } catch { /* ignore */ } }

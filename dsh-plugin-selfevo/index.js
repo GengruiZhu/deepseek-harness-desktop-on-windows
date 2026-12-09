@@ -51,6 +51,8 @@ const DEFAULTS = {
   // 知识库单文件上限（MB）与文本抽取上限（KB）
   kbMaxFileMB: 20,
   kbTextExtractKB: 512,
+  // 对话自动导入的最小间隔（毫秒）
+  kbImportThrottleMs: 15000,
 }
 
 const STATUS = { draft: 'draft', active: 'active', stale: 'stale', archived: 'archived', pinned: 'pinned' }
@@ -515,7 +517,7 @@ export function apply(ctx, rawConfig = {}) {
 
   function maybeImportDialogue(chatId) {
     const last = kbImportAt.get(chatId) || 0
-    if (now() - last < 15000) return
+    if (now() - last < (Number(cfg.kbImportThrottleMs) || 0)) return
     kbImportAt.set(chatId, now())
     try { importDialogue(chatId) } catch { /* ignore */ }
   }
@@ -763,7 +765,11 @@ export function apply(ctx, rawConfig = {}) {
         const key = String((session && session.id) || 'host')
         if (event.type === 'tool/call') handleToolCall(event.data, key)
         else if (event.type === 'tool/result') handleToolResult(event.data, key)
-        else if (event.type === 'turn/end') handleTurnEnd(event.data, key)
+        else if (event.type === 'turn/end') {
+          handleTurnEnd(event.data, key)
+          const sc = socialScope(key)
+          if (sc.chatId) maybeImportDialogue(sc.chatId)
+        }
       } catch (error) { log(`event ${event && event.type}: ${error instanceof Error ? error.message : String(error)}`) }
     })
   } catch (error) {
@@ -873,6 +879,7 @@ export function apply(ctx, rawConfig = {}) {
     const state = readJson(statePath, {})
     const idleMs = now() - (state.lastRunAt || 0)
     if (!force && idleMs < cfg.idleMinutes * 60000) return { skipped: true, idleMinutes: Math.round(idleMs / 60000) }
+    try { const info = kbInfo(); if (info.chatId) importDialogue(info.chatId) } catch { /* ignore */ }
     const mem = consolidate()
     const moved = migrateLifecycle()
     const report = healthReport()
