@@ -193,11 +193,21 @@ check('default dataDir under DSH_HOME (not package)', dataDir === (apply.lastDat
   const listAll = await byName.kb_list.execute({})
   check('shared kb_list lists chats', Array.isArray(listAll.chats) && listAll.chats.length === 2, listAll.chats)
 
-  // 8.8 turn/end 自动导入对话（不需要模型主动调 kb 工具）
+  // 8.8 turn/end 自动导入对话（不需要模型主动调 kb 工具，且必须落在该会话的 scope）
+  const mainKbDialogue = join(dataDir, 'kb', 'dialogue.jsonl')
+  const scopeDialogue = join(dataDir, 'scopes', 'chat-private_222', 'kb', 'dialogue.jsonl')
+  const countLines = f => (existsSync(f) ? readFileSync(f, 'utf8').split('\n').filter(Boolean).length : 0)
+  const mainBefore = countLines(mainKbDialogue)
   appendFileSync(join(chatlogDir, '2026-12-09.jsonl'), JSON.stringify({ t: 3000, chatId: 'private:222', who: '易先生', uid: '222', text: '再问一句：糯米稻和粳稻怎么选' }) + '\n', 'utf8')
-  eventHandlers[0]({ id: 'sess-stranger' }, { type: 'turn/end', data: { reason: 'completed' } })
-  const afterAuto = await byName.kb_list.execute({}, { agent: { id: 'sess-stranger' } })
-  check('turn/end auto-imports new dialogue', afterAuto.scope.dialogueLines === 3, afterAuto.scope)
+  eventHandlers[0]({ id: 'sess-stranger' }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  check('turn/end auto-import lands in chat scope', countLines(scopeDialogue) === 3, countLines(scopeDialogue))
+  check('turn/end auto-import does not pollute shared kb', countLines(mainKbDialogue) === mainBefore && mainBefore === 0, { mainBefore, after: countLines(mainKbDialogue) })
+
+  // 8.9 turn/end 的 reason 是 {kind:'completed'} 对象时也要触发 nudge
+  for (let i = 0; i < 9; i++) emit2(sy, { type: 'tool/call', data: { callId: `y${i}`, name: 'pwsh', arguments: JSON.stringify({ cmd: `echo y${i}` }) } })
+  emit2(sy, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  const nudges = JSON.parse(readFileSync(join(dataDir, 'nudge.json'), 'utf8'))
+  check('turn/end with object reason triggers nudge', Boolean(nudges['sess-y'] && nudges['sess-y'].text), nudges['sess-y'])
 
   // 9. 清理
   for (const d of disposers) { try { d() } catch { /* ignore */ } }

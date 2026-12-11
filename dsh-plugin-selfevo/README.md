@@ -1,4 +1,4 @@
-# dsh-plugin-selfevo 0.0.4
+# dsh-plugin-selfevo 0.0.5
 
 跨会话**技能库 + 两阶段记忆 + 复核队列 + 看门狗**，给 DeepSeek Harness（DSH）用。独立实现，只用 Node 内置模块。
 
@@ -36,6 +36,12 @@ plugin_manager install_bundle  target=E:\path\to\dsh-plugin-selfevo
 - 映射来源：`~/.dsh/plugins-data/aurabot/sessions.json`（`chatId → sessionId → level`）；可用 `aurabotSessionsPath` 覆盖。`level === 'full'`（主人私聊）与未登记会话走主库。
 - `selfevo_maintain` 与 30 分钟 curator 会遍历主库 + 所有 scopes：各自压缩记忆、迁移生命周期、写当日体检报告。
 - 关闭隔离：`isolateSocialChats: false` 恢复"所有人共用一份库"。
+
+## 0.0.5 变更：实盘跑了两天后的修复
+
+- **修复 nudge 从不触发**：`turn/end` 事件的 `reason` 是 `{ kind: "completed" }` 对象而不是字符串，原来 `reason === "completed"` 永远为假，导致"这轮步骤多、没 recall 技能"的提醒一次都没发出。现在兼容字符串与对象两种形态。
+- **修复对话自动导入写错位置**：`turn/end` 触发的自动导入没有切到会话对应的 scope，直接把陌生人的聊天写进了主库。现在按 `chatId` 落到 `scopes/chat-<chatId>/kb/`；已把历史误入主库的 250 行迁移回各自的库（主库剩 0 行）。
+- 使用指引补充：用过技能且成功后 `skill_manage feedback outcome=success` 记账，否则技能永远是 draft、也不会进入 stale/归档生命周期。
 
 ## 0.0.4 变更：陌生人隔离 + 每个好友的知识库
 

@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-selfevo",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "type": "module",
   "description": "Self-evolving skills + two-stage memory + watchdog for DeepSeek Harness (independent implementation)",
   "exports": {

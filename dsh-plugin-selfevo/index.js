@@ -65,6 +65,7 @@ const GUIDANCE = [
   '- 值得长期记住的项目事实/约定 → memory_note（带 weight 与 why）。',
   '- 复盘"当时为什么这么决定" → journal，写给以后的自己。',
   '- 待你拍板的钉住/归档在 review_queue list；模型只能建议，approve 才生效。',
+  '- 用过某个技能并成功后，用 skill_manage feedback（outcome=success）记账；只是参考过记 used——否则技能永远是 draft。',
   '- 好友发来的文件：拿到本机路径或下载地址后用 kb_add_file 存进他的知识库；聊天记录会自动进 kb。',
   '- 想翻某个好友说过什么/发过什么：kb_search；主人侧在 shared 会话用 chat 参数指定 chatId（kb_list 可看清单）。',
 ].join('\n')
@@ -741,7 +742,9 @@ export function apply(ctx, rawConfig = {}) {
 
   function handleTurnEnd(data, key) {
     const r = runtimeFor(key)
-    const success = !data || data.reason === undefined || data.reason === 'completed'
+    const reason = data && data.reason
+    const kind = typeof reason === 'string' ? reason : (reason && reason.kind)
+    const success = !reason || kind === undefined || kind === 'completed'
     const calls = r.turnToolCalls
     const usedSkill = r.lastSkillRecallAt > 0
     if (success && calls >= cfg.nudgeAfterToolCalls && !usedSkill) {
@@ -768,7 +771,12 @@ export function apply(ctx, rawConfig = {}) {
         else if (event.type === 'turn/end') {
           handleTurnEnd(event.data, key)
           const sc = socialScope(key)
-          if (sc.chatId) maybeImportDialogue(sc.chatId)
+          if (sc.chatId) {
+            withScope('chat-' + safeNs(sc.chatId), () => {
+              ensureChatInfo(sc.chatId)
+              maybeImportDialogue(sc.chatId)
+            })
+          }
         }
       } catch (error) { log(`event ${event && event.type}: ${error instanceof Error ? error.message : String(error)}`) }
     })
