@@ -1,4 +1,4 @@
-# dsh-plugin-selfevo 0.0.5
+# dsh-plugin-selfevo 0.0.6
 
 跨会话**技能库 + 两阶段记忆 + 复核队列 + 看门狗**，给 DeepSeek Harness（DSH）用。独立实现，只用 Node 内置模块。
 
@@ -36,6 +36,13 @@ plugin_manager install_bundle  target=E:\path\to\dsh-plugin-selfevo
 - 映射来源：`~/.dsh/plugins-data/aurabot/sessions.json`（`chatId → sessionId → level`）；可用 `aurabotSessionsPath` 覆盖。`level === 'full'`（主人私聊）与未登记会话走主库。
 - `selfevo_maintain` 与 30 分钟 curator 会遍历主库 + 所有 scopes：各自压缩记忆、迁移生命周期、写当日体检报告。
 - 关闭隔离：`isolateSocialChats: false` 恢复"所有人共用一份库"。
+
+## 0.0.6 变更：把"自记录"往"自进化"推一步
+
+- **recall 自动记账**：`skill_recall` 命中后自动给命中的技能写一条 `used`（同一会话同一技能 10 分钟内去重），技能不再永远是 draft，召回打分里的"使用频率"维度开始有数据。`success` 仍由模型显式 `feedback` 上报，避免虚增。
+- **nudge 降噪**：同一会话 30 分钟内只提醒一次；提醒里点名 2 个最近更新的技能（"现有技能：X、Y——先 skill_recall 看是否相关"），从泛泛提示变成可执行提示。
+- **文件链路**：好友消息里出现 `[文件 名字]` / `[闪传文件：名字]` 时，自动记到 `<scope>/kb/pending-files.jsonl`，并给该会话一条 nudge 提醒"取下载地址后 kb_add_file"；`kb_list` 会显示 `pendingFiles`。已入库的同名文件自动不再算 pending。
+- `selftest` 扩到 **53 项**（新增自动记账/去重、nudge 冷却、候选技能、文件待入库）。
 
 ## 0.0.5 变更：实盘跑了两天后的修复
 

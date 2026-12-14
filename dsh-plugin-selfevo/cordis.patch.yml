@@ -13,6 +13,10 @@
         nudgeAfterToolCalls: 8
         # nudge 在系统提示里保留的时长（分钟）
         nudgeTtlMinutes: 30
+        # recall 命中后自动记 used 的去重窗口（毫秒）
+        autoUsedCooldownMs: 600000
+        # 同一会话两次「该写技能」提醒的最小间隔（分钟）
+        nudgeCooldownMinutes: 30
         # 循环检测：同一 tool+参数 连续 N 次 → 提示换策略
         loopRepeatThreshold: 3
         # 慢调用阈值（毫秒）

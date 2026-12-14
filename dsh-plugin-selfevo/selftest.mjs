@@ -47,6 +47,11 @@ check('default dataDir under DSH_HOME (not package)', dataDir === (apply.lastDat
   check('patch keeps content + bumps status', lossless(patched) && patched.status === 'draft', patched)
   const recalled = await byName.skill_recall.execute({ query: '部署 DSH 插件', k: 3 })
   check('recall finds the skill and is lossless', lossless(recalled) && recalled.matches.length === 1 && recalled.matches[0].slug === 'deploy-dsh-plugin', recalled)
+  const ledgerPath = join(dataDir, 'usage.jsonl')
+  const usedCount = () => (existsSync(ledgerPath) ? readFileSync(ledgerPath, 'utf8').split('\n').filter(l => l.includes('auto:recall')).length : 0)
+  check('recall auto-records used', usedCount() === 1, usedCount())
+  await byName.skill_recall.execute({ query: '部署 DSH 插件' })
+  check('auto-used deduped within cooldown', usedCount() === 1, usedCount())
   const listed = await byName.skill_manage.execute({ op: 'list' })
   check('list lossless', lossless(listed) && listed.skills.length === 1, listed)
 
@@ -193,6 +198,13 @@ check('default dataDir under DSH_HOME (not package)', dataDir === (apply.lastDat
   const listAll = await byName.kb_list.execute({})
   check('shared kb_list lists chats', Array.isArray(listAll.chats) && listAll.chats.length === 2, listAll.chats)
 
+  // 8.7b 好友消息里的 [文件 xxx] 记成待入库
+  eventHandlers[0]({ id: 'sess-stranger' }, { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '给你看个文件 [文件 report.pdf] 帮我看看' }] } })
+  const pendingFile = join(dataDir, 'scopes', 'chat-private_222', 'kb', 'pending-files.jsonl')
+  check('file mention captured as pending', existsSync(pendingFile) && readFileSync(pendingFile, 'utf8').includes('report.pdf'), existsSync(pendingFile))
+  const kbWithPending = await byName.kb_list.execute({}, { agent: { id: 'sess-stranger' } })
+  check('kb_list reports pending files', kbWithPending.scope.pendingFiles >= 1, kbWithPending.scope)
+
   // 8.8 turn/end 自动导入对话（不需要模型主动调 kb 工具，且必须落在该会话的 scope）
   const mainKbDialogue = join(dataDir, 'kb', 'dialogue.jsonl')
   const scopeDialogue = join(dataDir, 'scopes', 'chat-private_222', 'kb', 'dialogue.jsonl')
@@ -208,6 +220,16 @@ check('default dataDir under DSH_HOME (not package)', dataDir === (apply.lastDat
   emit2(sy, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
   const nudges = JSON.parse(readFileSync(join(dataDir, 'nudge.json'), 'utf8'))
   check('turn/end with object reason triggers nudge', Boolean(nudges['sess-y'] && nudges['sess-y'].text), nudges['sess-y'])
+  const nudgeAt = nudges['sess-y'].at
+  for (let i = 0; i < 9; i++) emit2(sy, { type: 'tool/call', data: { callId: 'z' + i, name: 'pwsh', arguments: JSON.stringify({ cmd: 'echo z' + i }) } })
+  emit2(sy, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  const nudgesAgain = JSON.parse(readFileSync(join(dataDir, 'nudge.json'), 'utf8'))
+  check('nudge cooldown suppresses repeat', nudgesAgain['sess-y'].at === nudgeAt, nudgesAgain['sess-y'])
+  const sz = { id: 'sess-z' }
+  for (let i = 0; i < 9; i++) emit2(sz, { type: 'tool/call', data: { callId: 'w' + i, name: 'pwsh', arguments: JSON.stringify({ cmd: 'echo w' + i }) } })
+  emit2(sz, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  const nudgesZ = JSON.parse(readFileSync(join(dataDir, 'nudge.json'), 'utf8'))
+  check('nudge names candidate skills', String(nudgesZ['sess-z'].text).includes('现有技能：'), nudgesZ['sess-z'].text)
 
   // 9. 清理
   for (const d of disposers) { try { d() } catch { /* ignore */ } }

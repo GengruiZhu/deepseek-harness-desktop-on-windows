@@ -53,6 +53,10 @@ const DEFAULTS = {
   kbTextExtractKB: 512,
   // 对话自动导入的最小间隔（毫秒）
   kbImportThrottleMs: 15000,
+  // recall 命中后自动记 used 的去重窗口（毫秒）
+  autoUsedCooldownMs: 600000,
+  // 同一会话两次「该写技能」提醒的最小间隔（分钟）
+  nudgeCooldownMinutes: 30,
 }
 
 const STATUS = { draft: 'draft', active: 'active', stale: 'stale', archived: 'archived', pinned: 'pinned' }
@@ -66,7 +70,7 @@ const GUIDANCE = [
   '- 复盘"当时为什么这么决定" → journal，写给以后的自己。',
   '- 待你拍板的钉住/归档在 review_queue list；模型只能建议，approve 才生效。',
   '- 用过某个技能并成功后，用 skill_manage feedback（outcome=success）记账；只是参考过记 used——否则技能永远是 draft。',
-  '- 好友发来的文件：拿到本机路径或下载地址后用 kb_add_file 存进他的知识库；聊天记录会自动进 kb。',
+  '- 好友发来的文件：消息里会出现「[文件 名字]」，用 qq_api_call 取下载地址后 kb_add_file 存进他的知识库；聊天记录会自动进 kb。',
   '- 想翻某个好友说过什么/发过什么：kb_search；主人侧在 shared 会话用 chat 参数指定 chatId（kb_list 可看清单）。',
 ].join('\n')
 
@@ -147,7 +151,7 @@ export function apply(ctx, rawConfig = {}) {
   const sharedNudgePath = join(sharedRoot, 'nudge.json')
 
   // 存储根可切换：shared = 主库；scopes/<key> = 某个 QQ 你好友/群聊的独立库
-  let dataDir, skillsDir, memDir, reportsDir, ledgerPath, rawPath, summaryPath, pinnedPath, hitsPath, statePath, nudgePath, logPath, journalPath, reviewPath, kbDir, kbDialogue, kbIndex, kbState, kbFilesDir
+  let dataDir, skillsDir, memDir, reportsDir, ledgerPath, rawPath, summaryPath, pinnedPath, hitsPath, statePath, nudgePath, logPath, journalPath, reviewPath, kbDir, kbDialogue, kbIndex, kbState, kbFilesDir, kbPending
   function bindRoot(root) {
     dataDir = root
     skillsDir = join(root, 'skills')
@@ -168,6 +172,7 @@ export function apply(ctx, rawConfig = {}) {
     kbIndex = join(kbDir, 'files.jsonl')
     kbState = join(kbDir, 'ingest.state.json')
     kbFilesDir = join(kbDir, 'files')
+    kbPending = join(kbDir, 'pending-files.jsonl')
     for (const d of [root, skillsDir, memDir, reportsDir, kbDir, kbFilesDir]) ensureDir(d)
   }
   bindRoot(sharedRoot)
@@ -340,6 +345,18 @@ export function apply(ctx, rawConfig = {}) {
       } catch { /* ignore */ }
     }
     return stats
+  }
+
+  const autoUsedAt = new Map()
+  /** recall 命中即记 used（同一会话同一技能去重），避免技能永远停留在 draft。 */
+  function autoRecordUsed(slug, sessionKey) {
+    if (!slug) return
+    const k = sessionKey || 'host'
+    const mapKey = k + ':' + slug
+    const last = autoUsedAt.get(mapKey) || 0
+    if (now() - last < (Number(cfg.autoUsedCooldownMs) || 0)) return
+    autoUsedAt.set(mapKey, now())
+    try { appendFileSync(ledgerPath, JSON.stringify({ at: now(), slug, outcome: 'used', note: 'auto:recall' }) + '\n') } catch { /* ignore */ }
   }
 
   function recallSkills(query, k = cfg.maxRecall) {
@@ -569,15 +586,46 @@ export function apply(ctx, rawConfig = {}) {
     } catch { /* ignore */ }
   }
 
+  /** 好友消息里的 [文件 xxx] / [闪传文件：xxx] 记成待入库，并提醒取地址。 */
+  function captureFileMentions(chatId, message, sessionKey) {
+    if (!cfg.kbEnabled || !chatId || !message) return
+    const blocks = Array.isArray(message.content) ? message.content : []
+    const texts = []
+    for (const b of blocks) {
+      if (!b) continue
+      if (b.type === 'text' && typeof b.text === 'string') texts.push(b.text)
+      else if (b.type === 'file' && (b.name || b.filename)) texts.push('[文件 ' + (b.name || b.filename) + ']')
+    }
+    if (!texts.length) return
+    const names = new Set()
+    for (const text of texts) {
+      for (const m of text.matchAll(/\[文件\s+([^\]\n]+?)\]/g)) names.add(m[1].trim())
+      for (const m of text.matchAll(/\[闪传文件[：:]\s*([^\]\n]+?)\]/g)) names.add(m[1].trim())
+    }
+    for (const name of names) {
+      if (!name) continue
+      try {
+        appendFileSync(kbPending, JSON.stringify({ at: now(), chatId: String(chatId), name: String(name).slice(0, 200), status: 'pending' }) + '\n')
+        setNudge(sessionKey, '好友发了文件「' + name + '」：用 qq_api_call（get_private_file_url / get_group_file_url）取下载地址后，kb_add_file 存进他的知识库。')
+        log('pending file ' + chatId + ': ' + name)
+      } catch { /* ignore */ }
+    }
+  }
+
   function kbSummary() {
     const info = kbInfo()
     const lines = readText(kbDialogue, '').split('\n').filter(Boolean).length
     const files = readText(kbIndex, '').split('\n').filter(Boolean).map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+    const addedNames = new Set(files.map(f => String(f.name || '')))
+    const pending = readText(kbPending, '').split('\n').filter(Boolean).map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+      .filter(p => !addedNames.has(String(p.name || '')))
     return {
       chat: info.chatId || 'shared',
       title: info.title || (info.chatId ? '' : '主库'),
       dialogueLines: lines,
       files: files.length,
+      pendingFiles: pending.length,
+      recentPending: pending.slice(-5).map(p => ({ at: p.at, name: p.name })),
       recentFiles: files.slice(-10).map(f => ({ at: f.at, name: f.name, size: f.size, note: f.note || '' })),
     }
   }
@@ -740,6 +788,21 @@ export function apply(ctx, rawConfig = {}) {
     return { name, ok, elapsed }
   }
 
+  function recentSkillNames(limit = 2) {
+    try {
+      return listSkills(false)
+        .filter(s => s.status !== STATUS.archived)
+        .sort((a, b) => b.mtime - a.mtime)
+        .slice(0, limit)
+        .map(s => s.slug)
+    } catch { return [] }
+  }
+
+  function nudgeFresh(key) {
+    const n = readNudges()[key || 'host']
+    return Boolean(n && n.at && now() - n.at < (Number(cfg.nudgeCooldownMinutes) || 0) * 60000)
+  }
+
   function handleTurnEnd(data, key) {
     const r = runtimeFor(key)
     const reason = data && data.reason
@@ -748,8 +811,14 @@ export function apply(ctx, rawConfig = {}) {
     const calls = r.turnToolCalls
     const usedSkill = r.lastSkillRecallAt > 0
     if (success && calls >= cfg.nudgeAfterToolCalls && !usedSkill) {
-      setNudge(key, '这轮步骤不少且没用到既有技能：如果有可复用流程，用 skill_manage create 记下来（description 写清"什么时候该用它"）；如果是新坑，patch 进已有技能。')
-      log(`nudge turn calls=${calls} [${key || 'host'}]`)
+      if (nudgeFresh(key)) {
+        log(`nudge suppressed (cooldown) calls=${calls} [${key || 'host'}]`)
+      } else {
+        const names = recentSkillNames(2)
+        const hint = names.length ? `现有技能：${names.join('、')}——先 skill_recall 看是否相关；` : ''
+        setNudge(key, hint + '这轮步骤不少且没用到既有技能：如果有可复用流程，用 skill_manage create 记下来（description 写清"什么时候该用它"）；如果是新坑，patch 进已有技能。')
+        log(`nudge turn calls=${calls} [${key || 'host'}]`)
+      }
     }
     if (success && calls > 0 && !usedSkill && calls < cfg.nudgeAfterToolCalls) {
       log(`turn end calls=${calls} (below nudge threshold) [${key || 'host'}]`)
@@ -768,6 +837,15 @@ export function apply(ctx, rawConfig = {}) {
         const key = String((session && session.id) || 'host')
         if (event.type === 'tool/call') handleToolCall(event.data, key)
         else if (event.type === 'tool/result') handleToolResult(event.data, key)
+        else if (event.type === 'user/message') {
+          const sc = socialScope(key)
+          if (sc.chatId) {
+            withScope('chat-' + safeNs(sc.chatId), () => {
+              ensureChatInfo(sc.chatId)
+              captureFileMentions(sc.chatId, event.data, key)
+            })
+          }
+        }
         else if (event.type === 'turn/end') {
           handleTurnEnd(event.data, key)
           const sc = socialScope(key)
@@ -965,7 +1043,11 @@ export function apply(ctx, rawConfig = {}) {
         const key = exec && exec.agent && exec.agent.id
         return runScoped(exec, () => {
           const matches = recallSkills(String(a.query || ''), a.k || cfg.maxRecall)
-          if (matches.length) { runtimeFor(key).lastSkillRecallAt = now(); clearNudge(key) }
+          if (matches.length) {
+            runtimeFor(key).lastSkillRecallAt = now()
+            clearNudge(key)
+            for (const m of matches.slice(0, 3)) autoRecordUsed(m.slug, key)
+          }
           return { matches }
         })
       },
