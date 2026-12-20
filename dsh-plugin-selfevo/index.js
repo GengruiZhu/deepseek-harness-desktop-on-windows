@@ -818,7 +818,9 @@ export function apply(ctx, rawConfig = {}) {
               if (Array.isArray(c)) textOut = c.filter(b => b && b.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n')
             }
             if (role && textOut && textOut.trim()) {
-              entries.push({ at: Number(e.time) || 0, src: 'dsh', session: meta.session || s, project: meta.cwd || w, role, text: textOut.trim().slice(0, 4000) })
+              const trimmed = textOut.trim()
+              if (role === 'user' && /^<system-reminder>/.test(trimmed)) { /* 跳过注入块 */ }
+              else entries.push({ at: Number(e.time) || 0, src: 'dsh', session: meta.session || s, project: meta.cwd || w, role, text: trimmed.slice(0, 4000) })
             }
             if (seq > lastSeq) lastSeq = seq
           }
@@ -938,7 +940,7 @@ export function apply(ctx, rawConfig = {}) {
       const st = archiveState()
       const result = {}
       let incomplete = false
-      for (const [name, fn] of [['dsh', syncDshArchive], ['claude-code', syncClaudeArchive], ['codex', syncCodexArchive]]) {
+      for (const [name, fn] of [['claude-code', syncClaudeArchive], ['codex', syncCodexArchive], ['dsh', syncDshArchive]]) {
         if (!full && Date.now() > deadline) { incomplete = true; break }
         const res = fn(st, deadline, full)
         result[name] = { added: res.added, files: res.files }
