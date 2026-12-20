@@ -16,7 +16,7 @@ plugin_manager install_bundle  target=E:\path\to\dsh-plugin-selfevo
 
 装完重载即生效；数据默认落 `~/.dsh/selfevo/`（`DSH_HOME` 优先，可用 `dataDir` 覆盖）。
 
-## 工具（11 个）
+## 工具（12 个）
 
 | 工具 | 作用 |
 |---|---|
@@ -29,6 +29,7 @@ plugin_manager install_bundle  target=E:\path\to\dsh-plugin-selfevo
 | `kb_search` / `kb_list` | 知识库检索 / 概况（对话 + 文件；主人可用 chat 指定好友） |
 | `kb_add_file` | 把好友发来的文件存进他的知识库（路径或 URL） |
 | `kb_ingest` | 手动把聊天记录增量导入知识库 |
+| `kb_sync` | 增量扫描 DSH/Claude Code/Codex 对话写入全源档案（仅主人） |
 
 ## 0.0.4 变更：陌生人隔离
 
@@ -42,7 +43,13 @@ plugin_manager install_bundle  target=E:\path\to\dsh-plugin-selfevo
 - **recall 自动记账**：`skill_recall` 命中后自动给命中的技能写一条 `used`（同一会话同一技能 10 分钟内去重），技能不再永远是 draft，召回打分里的"使用频率"维度开始有数据。`success` 仍由模型显式 `feedback` 上报，避免虚增。
 - **nudge 降噪**：同一会话 30 分钟内只提醒一次；提醒里点名 2 个最近更新的技能（"现有技能：X、Y——先 skill_recall 看是否相关"），从泛泛提示变成可执行提示。
 - **文件链路**：好友消息里出现 `[文件 名字]` / `[闪传文件：名字]` 时，自动记到 `<scope>/kb/pending-files.jsonl`，并给该会话一条 nudge 提醒"取下载地址后 kb_add_file"；`kb_list` 会显示 `pendingFiles`。已入库的同名文件自动不再算 pending。
-- `selftest` 扩到 **53 项**（新增自动记账/去重、nudge 冷却、候选技能、文件待入库）。
+- `selftest` 扩到 **63 项**（自动记账/去重、nudge 冷却、候选技能、文件待入库、全源档案三源入档与检索）。
+- **全源对话档案（新）**：自动读入本机所有 agent 的对话 —— **DSH 会话**（`~/.dsh/sessions/*/*/session.v4.jsonl.zstd`，多帧 zstd）、**Claude Code**（`~/.claude/projects/*/*.jsonl`）、**Codex**（`~/.codex/sessions/**/*.jsonl` + `archived_sessions`）——规范化成统一格式落 `archive/{dsh,claude-code,codex}.jsonl`，增量（按文件 offset / DSH seq 水位），后台每 20 秒扫一小段，`kb_sync` 可手动强制（`full: true` 跑到追平）。
+- **跨源检索**：`kb_search` 新增 `archive: true`（可加 `source: dsh|claude-code|codex`、`sinceDays`），主库/主人会话可用，陌生人会话禁止；`kb_list` 返回 `archive` 统计。用于回答"某个 agent 软件里以前怎么解决的"。
+- **stale 判据修正**：`max(文件 mtime, 最近使用时间)`，用过（recall/feedback）的技能不会仅因文件旧被标 stale。
+- **自动激活**：被 recall 使用达到 `autoActivateAfterUses`（默认 3）次的 draft 技能自动转 `active`（不需要显式 success）。
+- **待入库文件再提醒**：有未解决的 pending 文件时，该会话每次 `turn/end` 会重新提示（文案变化或超过 1 小时才重写），不再只提醒一次。
+- 说明：Antigravity 的对话是 protobuf 二进制（`.db` 里的 steps/gen_metadata），Quick / Claude Desktop 的对话在云端或 IndexedDB，本版未纳入；如需可再加适配器。
 
 ## 0.0.5 变更：实盘跑了两天后的修复
 

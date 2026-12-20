@@ -12,8 +12,9 @@
  */
 import {
   existsSync, mkdirSync, readFileSync, readdirSync, appendFileSync, writeFileSync,
-  renameSync, statSync, copyFileSync, unlinkSync,
+  renameSync, statSync, copyFileSync, unlinkSync, openSync, readSync, closeSync,
 } from 'node:fs'
+import { zstdDecompressSync } from 'node:zlib'
 import { join, dirname, basename } from 'node:path'
 import { get as httpsGet } from 'node:https'
 import { get as httpGet } from 'node:http'
@@ -57,6 +58,17 @@ const DEFAULTS = {
   autoUsedCooldownMs: 600000,
   // 同一会话两次「该写技能」提醒的最小间隔（分钟）
   nudgeCooldownMinutes: 30,
+  // 自动激活：被 recall 使用达到多少次后 draft → active
+  autoActivateAfterUses: 3,
+  // 全源对话档案（DSH / Claude Code / Codex 的对话统一读入可检索）
+  archiveEnabled: true,
+  archiveSyncIntervalMs: 20000,
+  archiveSyncBudgetMs: 800,
+  archiveSearchWindow: 30000,
+  // 数据源目录覆盖（留空用默认：~/.dsh/sessions、~/.claude/projects、~/.codex/sessions）
+  archiveDshDir: '',
+  archiveClaudeDir: '',
+  archiveCodexDir: '',
 }
 
 const STATUS = { draft: 'draft', active: 'active', stale: 'stale', archived: 'archived', pinned: 'pinned' }
@@ -357,6 +369,14 @@ export function apply(ctx, rawConfig = {}) {
     if (now() - last < (Number(cfg.autoUsedCooldownMs) || 0)) return
     autoUsedAt.set(mapKey, now())
     try { appendFileSync(ledgerPath, JSON.stringify({ at: now(), slug, outcome: 'used', note: 'auto:recall' }) + '\n') } catch { /* ignore */ }
+    try {
+      const s = readSkill(slug)
+      const uses = (ledgerStats().get(slug) || {}).uses || 0
+      if (s && s.status === STATUS.draft && uses >= (Number(cfg.autoActivateAfterUses) || 3)) {
+        writeFileSync(skillFile(slug), renderSkill({ ...s.meta, status: STATUS.active }, s.content), 'utf8')
+        log(`auto-activate ${slug} uses=${uses}`)
+      }
+    } catch { /* ignore */ }
   }
 
   function recallSkills(query, k = cfg.maxRecall) {
@@ -612,13 +632,18 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
+  function pendingEntries() {
+    const files = readText(kbIndex, '').split('\n').filter(Boolean).map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+    const addedNames = new Set(files.map(f => String(f.name || '')))
+    return readText(kbPending, '').split('\n').filter(Boolean).map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+      .filter(p => !addedNames.has(String(p.name || '')))
+  }
+
   function kbSummary() {
     const info = kbInfo()
     const lines = readText(kbDialogue, '').split('\n').filter(Boolean).length
     const files = readText(kbIndex, '').split('\n').filter(Boolean).map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
-    const addedNames = new Set(files.map(f => String(f.name || '')))
-    const pending = readText(kbPending, '').split('\n').filter(Boolean).map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
-      .filter(p => !addedNames.has(String(p.name || '')))
+    const pending = pendingEntries()
     return {
       chat: info.chatId || 'shared',
       title: info.title || (info.chatId ? '' : '主库'),
@@ -690,6 +715,278 @@ export function apply(ctx, rawConfig = {}) {
     }
     appendFileSync(join(root, 'kb', 'files.jsonl'), JSON.stringify({ at: now(), name: String(name), size: buf.length, sha1: h, stored, note: String(note || '').slice(0, 300), text }) + '\n')
     return { name: String(name), size: buf.length, sha1: h, stored, note: String(note || ''), textChars: text.length }
+  }
+
+  // ---------- 全源对话档案：把本机所有 agent 的对话统一读进来，建一个可检索的体系 ----------
+  const archiveRoot = join(sharedRoot, 'archive')
+  ensureDir(archiveRoot)
+  const archiveStatePath = join(archiveRoot, 'state.json')
+  const archiveSources = {
+    dsh: join(archiveRoot, 'dsh.jsonl'),
+    'claude-code': join(archiveRoot, 'claude-code.jsonl'),
+    codex: join(archiveRoot, 'codex.jsonl'),
+  }
+  const ARCHIVE_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+  let archiveBusy = false
+
+  function archiveState() { return readJson(archiveStatePath, { files: {}, totals: {}, lastSyncAt: 0 }) }
+  function saveArchiveState(st) { writeJson(archiveStatePath, st) }
+
+  function archiveAppend(st, src, entries) {
+    if (!entries.length) return 0
+    try { appendFileSync(archiveSources[src], entries.map(e => JSON.stringify(e)).join('\n') + '\n', 'utf8') } catch { return 0 }
+    st.totals = st.totals || {}
+    st.totals[src] = (Number(st.totals[src]) || 0) + entries.length
+    return entries.length
+  }
+
+  function listFilesRecursive(dir, suffix, out = []) {
+    try {
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        const p = join(dir, e.name)
+        if (e.isDirectory()) listFilesRecursive(p, suffix, out)
+        else if (e.name.endsWith(suffix)) out.push(p)
+      }
+    } catch { /* ignore */ }
+    return out
+  }
+
+  function archiveReadDelta(file, size, offset, prevMeta) {
+    const fd = openSync(file, 'r')
+    const buf = Buffer.alloc(size - offset)
+    try { readSync(fd, buf, 0, buf.length, offset) } finally { closeSync(fd) }
+    const text = buf.toString('utf8')
+    const lastNl = text.lastIndexOf('\n')
+    if (lastNl < 0) return { lines: [], consumed: 0, meta: prevMeta }
+    const complete = text.slice(0, lastNl + 1)
+    return { lines: complete.split('\n').filter(Boolean), consumed: Buffer.byteLength(complete, 'utf8'), meta: prevMeta }
+  }
+
+  // ① DSH 自己的会话（session.v4.jsonl.zstd，多帧 zstd）
+  function syncDshArchive(st, deadline, full) {
+    const root = (cfg.archiveDshDir && String(cfg.archiveDshDir).trim()) || join(dshHome, 'sessions')
+    let added = 0
+    let files = 0
+    let incomplete = false
+    let workspaces = []
+    try { workspaces = readdirSync(root, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name) } catch { return { added, files, incomplete } }
+    for (const w of workspaces) {
+      let sessions = []
+      try { sessions = readdirSync(join(root, w), { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name) } catch { continue }
+      for (const s of sessions) {
+        if (!full && Date.now() > deadline) { incomplete = true; break }
+        const file = join(root, w, s, 'session.v4.jsonl.zstd')
+        if (!existsSync(file)) continue
+        files += 1
+        const size = statSync(file).size
+        const prev = st.files[file] || { offset: 0, lastSeq: -1, meta: {} }
+        let offset = Number(prev.offset) || 0
+        let lastSeq = typeof prev.lastSeq === 'number' ? prev.lastSeq : -1
+        if (size < offset) { offset = 0; lastSeq = -1 }
+        if (size <= offset) continue
+        const fd = openSync(file, 'r')
+        const buf = Buffer.alloc(size - offset)
+        try { readSync(fd, buf, 0, buf.length, offset) } finally { closeSync(fd) }
+        let meta = prev.meta || {}
+        let frameOffset = offset
+        let idx = 0
+        const entries = []
+        while (idx < buf.length - 4) {
+          const hit = buf.indexOf(ARCHIVE_MAGIC, idx)
+          if (hit < 0) break
+          frameOffset = offset + hit
+          idx = hit + 4
+          let text = ''
+          try { text = zstdDecompressSync(buf.subarray(hit)).toString('utf8') } catch { continue }
+          for (const line of text.split('\n')) {
+            if (!line) continue
+            let e
+            try { e = JSON.parse(line) } catch { continue }
+            if (e.type === 'session') { meta = { session: e.id || s, cwd: e.cwd || '' }; continue }
+            const seq = typeof e.seq === 'number' ? e.seq : -1
+            if (seq >= 0 && seq <= lastSeq) continue
+            let role = ''
+            let textOut = ''
+            if (e.type === 'user/message') {
+              role = 'user'
+              const c = e.data && e.data.content
+              if (Array.isArray(c)) textOut = c.filter(b => b && b.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n')
+              else if (typeof c === 'string') textOut = c
+            } else if (e.type === 'assistant/message') {
+              role = 'assistant'
+              const c = e.data && e.data.message && e.data.message.content
+              if (Array.isArray(c)) textOut = c.filter(b => b && b.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n')
+            }
+            if (role && textOut && textOut.trim()) {
+              entries.push({ at: Number(e.time) || 0, src: 'dsh', session: meta.session || s, project: meta.cwd || w, role, text: textOut.trim().slice(0, 4000) })
+            }
+            if (seq > lastSeq) lastSeq = seq
+          }
+        }
+        st.files[file] = { offset: frameOffset, lastSeq, meta, size }
+        added += archiveAppend(st, 'dsh', entries)
+      }
+      if (incomplete) break
+    }
+    return { added, files, incomplete }
+  }
+
+  // ② Claude Code（~/.claude/projects/<project>/<session>.jsonl）
+  function syncClaudeArchive(st, deadline, full) {
+    const root = (cfg.archiveClaudeDir && String(cfg.archiveClaudeDir).trim()) || join(process.env.USERPROFILE || homedir(), '.claude', 'projects')
+    let added = 0
+    let files = 0
+    let incomplete = false
+    let projects = []
+    try { projects = readdirSync(root, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name) } catch { return { added, files, incomplete } }
+    for (const proj of projects) {
+      let names = []
+      try { names = readdirSync(join(root, proj)).filter(f => f.endsWith('.jsonl')) } catch { continue }
+      for (const name of names) {
+        if (!full && Date.now() > deadline) { incomplete = true; break }
+        const file = join(root, proj, name)
+        let size = 0
+        try { size = statSync(file).size } catch { continue }
+        files += 1
+        const prev = st.files[file] || { offset: 0, meta: {} }
+        let offset = Number(prev.offset) || 0
+        if (size < offset) offset = 0
+        if (size <= offset) continue
+        const { lines, consumed } = archiveReadDelta(file, size, offset, prev.meta)
+        if (!lines.length) continue
+        let meta = prev.meta || {}
+        const entries = []
+        for (const line of lines) {
+          let o
+          try { o = JSON.parse(line) } catch { continue }
+          if (o.sessionId) meta = { ...meta, session: String(o.sessionId) }
+          if (o.cwd) meta = { ...meta, cwd: String(o.cwd) }
+          if (o.type !== 'user' && o.type !== 'assistant') continue
+          if (o.isSidechain) continue
+          const m = o.message
+          let textOut = ''
+          if (m && typeof m.content === 'string') textOut = m.content
+          else if (m && Array.isArray(m.content)) textOut = m.content.filter(b => b && b.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n')
+          if (!textOut.trim()) continue
+          entries.push({ at: Date.parse(o.timestamp) || Number(o.sentAtMs) || 0, src: 'claude-code', session: meta.session || name, project: meta.cwd || proj, role: o.type, text: textOut.trim().slice(0, 4000) })
+        }
+        st.files[file] = { offset: offset + consumed, meta, size }
+        added += archiveAppend(st, 'claude-code', entries)
+      }
+      if (incomplete) break
+    }
+    return { added, files, incomplete }
+  }
+
+  // ③ Codex（~/.codex/sessions/**/rollout-*.jsonl + archived_sessions）
+  function syncCodexArchive(st, deadline, full) {
+    const userHome = process.env.USERPROFILE || homedir()
+    const roots = []
+    const customDir = cfg.archiveCodexDir && String(cfg.archiveCodexDir).trim()
+    if (customDir) roots.push(customDir)
+    else { roots.push(join(userHome, '.codex', 'sessions')); roots.push(join(userHome, '.codex', 'archived_sessions')) }
+    const filesList = []
+    for (const r of roots) listFilesRecursive(r, '.jsonl', filesList)
+    let added = 0
+    let files = 0
+    let incomplete = false
+    for (const file of filesList) {
+      if (!full && Date.now() > deadline) { incomplete = true; break }
+      let size = 0
+      try { size = statSync(file).size } catch { continue }
+      files += 1
+      const prev = st.files[file] || { offset: 0, meta: {} }
+      let offset = Number(prev.offset) || 0
+      if (size < offset) offset = 0
+      if (size <= offset) continue
+      const { lines, consumed } = archiveReadDelta(file, size, offset, prev.meta)
+      if (!lines.length) continue
+      let meta = prev.meta || {}
+      const entries = []
+      for (const line of lines) {
+        let o
+        try { o = JSON.parse(line) } catch { continue }
+        if (o.type === 'session_meta' && o.payload) {
+          meta = { session: String(o.payload.id || o.payload.session_id || meta.session || ''), cwd: String(o.payload.cwd || meta.cwd || '') }
+          continue
+        }
+        if (o.type !== 'response_item' || !o.payload || o.payload.type !== 'message') continue
+        const role = o.payload.role
+        if (role !== 'user' && role !== 'assistant') continue
+        const content = o.payload.content
+        let textOut = ''
+        if (Array.isArray(content)) textOut = content.filter(b => b && typeof b.text === 'string' && ['input_text', 'output_text', 'text'].includes(b.type)).map(b => b.text).join('\n')
+        else if (typeof content === 'string') textOut = content
+        if (!textOut.trim()) continue
+        if (role === 'user' && /^\s*<(environment_context|app-context|user_instructions)/.test(textOut)) continue
+        entries.push({ at: Date.parse(o.timestamp) || 0, src: 'codex', session: meta.session || basename(file), project: meta.cwd || '', role, text: textOut.trim().slice(0, 4000) })
+      }
+      st.files[file] = { offset: offset + consumed, meta, size }
+      added += archiveAppend(st, 'codex', entries)
+    }
+    return { added, files, incomplete }
+  }
+
+  function syncArchive(opts = {}) {
+    if (!cfg.archiveEnabled) return { ok: false, reason: 'archive disabled' }
+    if (archiveBusy) return { ok: false, reason: 'busy' }
+    archiveBusy = true
+    try {
+      const full = Boolean(opts.full)
+      const maxMs = Math.max(200, Math.min(Number(opts.maxMs) || 3000, 60000))
+      const deadline = Date.now() + maxMs
+      const st = archiveState()
+      const result = {}
+      let incomplete = false
+      for (const [name, fn] of [['dsh', syncDshArchive], ['claude-code', syncClaudeArchive], ['codex', syncCodexArchive]]) {
+        if (!full && Date.now() > deadline) { incomplete = true; break }
+        const res = fn(st, deadline, full)
+        result[name] = { added: res.added, files: res.files }
+        if (res.incomplete) incomplete = true
+        saveArchiveState(st)
+      }
+      st.lastSyncAt = now()
+      saveArchiveState(st)
+      return { ok: true, incomplete, sources: result, lastSyncAt: st.lastSyncAt }
+    } finally { archiveBusy = false }
+  }
+
+  function archiveSearch(query, opts = {}) {
+    const q = tokenize(query)
+    if (!q.size) return []
+    const k = Math.max(1, Math.min(Number(opts.k) || 10, 50))
+    const since = opts.sinceDays ? now() - Number(opts.sinceDays) * 86400000 : 0
+    const wanted = opts.source ? [String(opts.source)] : Object.keys(archiveSources)
+    const window = Math.max(1000, Number(cfg.archiveSearchWindow) || 30000)
+    const out = []
+    for (const src of wanted) {
+      const file = archiveSources[src]
+      if (!file || !existsSync(file)) continue
+      let lines = []
+      try { lines = readText(file, '').split('\n') } catch { continue }
+      const start = Math.max(0, lines.length - 1 - window)
+      for (let i = start; i < lines.length; i += 1) {
+        const l = lines[i]
+        if (!l) continue
+        let o
+        try { o = JSON.parse(l) } catch { continue }
+        if (since && (o.at || 0) < since) continue
+        const s = scoreText(q, String(o.text || ''))
+        if (s <= 0) continue
+        out.push({ kind: 'archive', src: o.src || src, score: Number(s.toFixed(3)), at: o.at || 0, session: o.session || '', project: o.project || '', role: o.role || '', text: String(o.text || '').slice(0, 400) })
+      }
+    }
+    return out.sort((a, b) => b.score - a.score).slice(0, k)
+  }
+
+  function archiveSummary() {
+    const st = archiveState()
+    const sources = {}
+    for (const src of Object.keys(archiveSources)) {
+      const file = archiveSources[src]
+      sources[src] = { messages: (st.totals && Number(st.totals[src])) || 0, bytes: existsSync(file) ? statSync(file).size : 0 }
+    }
+    return { enabled: Boolean(cfg.archiveEnabled), lastSyncAt: st.lastSyncAt || 0, sources }
   }
 
   // ---------- 人脑层：日志 / 复核队列 ----------
@@ -853,6 +1150,15 @@ export function apply(ctx, rawConfig = {}) {
             withScope('chat-' + safeNs(sc.chatId), () => {
               ensureChatInfo(sc.chatId)
               maybeImportDialogue(sc.chatId)
+              try {
+                const pending = pendingEntries()
+                if (pending.length) {
+                  const names = pending.slice(0, 3).map(p => p.name).join('、')
+                  const reminder = '还有待入库文件：' + names + '；用 qq_api_call 取下载地址后 kb_add_file 存进他的知识库。'
+                  const existing = readNudges()[key]
+                  if (!existing || existing.text !== reminder || now() - (existing.at || 0) > 3600000) setNudge(key, reminder)
+                }
+              } catch { /* ignore */ }
             })
           }
         }
@@ -896,9 +1202,11 @@ export function apply(ctx, rawConfig = {}) {
   // ---------- L4 Watchdog ----------
   function migrateLifecycle() {
     const moved = []
+    const usage = ledgerStats()
     for (const s of listSkills(false)) {
       if (s.status === STATUS.pinned || s.status === STATUS.archived) continue
-      const age = (now() - s.mtime) / 86400000
+      const lastUsed = (usage.get(s.slug) || {}).lastUsed || 0
+      const age = (now() - Math.max(s.mtime, lastUsed)) / 86400000
       if (age >= cfg.archiveAfterDays) {
         const r = queueReview('archive-skill', { name: s.slug }, `${cfg.archiveAfterDays} 天未更新，建议归档`)
         if (!r.deduped) moved.push(`${s.slug}→queued-for-archive`)
@@ -994,6 +1302,17 @@ export function apply(ctx, rawConfig = {}) {
     if (typeof timer.unref === 'function') timer.unref()
     ctx.effect(() => () => { try { clearInterval(timer) } catch { /* ignore */ } })
   } catch { /* timer unavailable */ }
+
+  try {
+    if (cfg.archiveEnabled) {
+      let archiveTimer = null
+      const kick = setTimeout(() => { try { syncArchive({ maxMs: Number(cfg.archiveSyncBudgetMs) || 800 }) } catch { /* ignore */ } }, 4000)
+      if (typeof kick.unref === 'function') kick.unref()
+      archiveTimer = setInterval(() => { try { syncArchive({ maxMs: Number(cfg.archiveSyncBudgetMs) || 800 }) } catch { /* ignore */ } }, Math.max(2000, Number(cfg.archiveSyncIntervalMs) || 20000))
+      if (typeof archiveTimer.unref === 'function') archiveTimer.unref()
+      ctx.effect(() => () => { try { clearTimeout(kick); clearInterval(archiveTimer) } catch { /* ignore */ } })
+    }
+  } catch { /* ignore */ }
 
   // ---------- 工具注册 ----------
   const objectSchema = { type: 'object', properties: {}, additionalProperties: true }
@@ -1111,12 +1430,15 @@ export function apply(ctx, rawConfig = {}) {
     register({
       name: 'kb_search',
       description: '检索知识库：对话存档 + 文件（文件名/备注/文本内容）。陌生人会话只能查自己的库；主库会话可用 chat 指定某个 QQ 好友。',
-      parameters: { type: 'object', properties: { query: { type: 'string' }, chat: { type: 'string', description: 'chatId，如 private:4797781；仅主库会话有效' }, k: { type: 'number' } }, required: ['query'], additionalProperties: false },
+      parameters: { type: 'object', properties: { query: { type: 'string' }, chat: { type: 'string', description: 'chatId，如 private:4797781；仅主库会话有效' }, k: { type: 'number' }, archive: { type: 'boolean', description: 'true=在主库会话里搜全源对话档案（DSH/Claude Code/Codex），仅主人可用' }, source: { type: 'string', enum: ['dsh', 'claude-code', 'codex'], description: '配合 archive 使用，限定来源' }, sinceDays: { type: 'number', description: '配合 archive：只看最近 N 天' } }, required: ['query'], additionalProperties: false },
       output: { schema: objectSchema, render: (_a, v) => out(v) },
       async execute(a, exec) {
         return runScoped(exec, () => {
           const own = currentChatId()
           const wanted = own ? '' : String(a.chat || '').trim()
+          if (a.archive && !own && !wanted) {
+            return { hits: archiveSearch(String(a.query || ''), { k: a.k, source: a.source, sinceDays: a.sinceDays }), archive: true }
+          }
           const run = () => {
             if (!own && wanted) { ensureChatInfo(wanted); importDialogue(wanted) }
             return { hits: kbSearchLocal(String(a.query || ''), a.k) }
@@ -1128,7 +1450,7 @@ export function apply(ctx, rawConfig = {}) {
 
     register({
       name: 'kb_list',
-      description: '查看知识库概况（对话条数、文件数、最近文件）。主库会话可列出所有 QQ 好友/群；用 chat 只看某一个。',
+      description: '查看知识库概况（对话条数、文件数、最近文件、全源档案统计）。主库会话可列出所有 QQ 好友/群；用 chat 只看某一个。',
       parameters: { type: 'object', properties: { chat: { type: 'string' } }, additionalProperties: false },
       output: { schema: objectSchema, render: (_a, v) => out(v) },
       async execute(a, exec) {
@@ -1137,7 +1459,7 @@ export function apply(ctx, rawConfig = {}) {
           if (own) return { scope: kbSummary() }
           const wanted = String(a.chat || '').trim()
           if (wanted) return { scope: withScope('chat-' + safeNs(wanted), () => { ensureChatInfo(wanted); importDialogue(wanted); return kbSummary() }) }
-          return { scope: kbSummary(), chats: kbChats() }
+          return { scope: kbSummary(), chats: kbChats(), archive: archiveSummary() }
         })
       },
     })
@@ -1169,6 +1491,19 @@ export function apply(ctx, rawConfig = {}) {
           const wanted = String(a.chat || '').trim()
           if (!wanted) return { imported: 0, reason: 'not a QQ chat scope; specify chat' }
           return withScope('chat-' + safeNs(wanted), () => { ensureChatInfo(wanted); return importDialogue(wanted) })
+        })
+      },
+    })
+
+    register({
+      name: 'kb_sync',
+      description: '增量扫描本机各 agent 的对话（DSH 会话、Claude Code、Codex）写进全源对话档案，供 kb_search(archive=true) 检索。仅主人可用。',
+      parameters: { type: 'object', properties: { full: { type: 'boolean', description: 'true=一直跑到追平（可能较慢）' }, maxMs: { type: 'number', description: '本次最多用时（毫秒），默认 5000' } }, additionalProperties: false },
+      output: { schema: objectSchema, render: (_a, v) => out(v) },
+      async execute(a, exec) {
+        return runScoped(exec, () => {
+          if (currentChatId()) throw new Error('kb_sync is owner-only (shared scope)')
+          return syncArchive({ full: a.full === true, maxMs: Number(a.maxMs) || 5000 })
         })
       },
     })

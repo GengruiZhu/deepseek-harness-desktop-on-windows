@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { zstdCompressSync } from 'node:zlib'
 
 const home = mkdtempSync(join(tmpdir(), 'selfevo-home-'))
 process.env.DSH_HOME = home
@@ -29,10 +30,10 @@ const ctx = {
   logger: { warn: () => {} },
 }
 
-apply(ctx, { longCallMs: 5, archiveAfterDays: 0, nudgeAfterToolCalls: 8, kbImportThrottleMs: 0 })
+apply(ctx, { longCallMs: 5, archiveAfterDays: 0, nudgeAfterToolCalls: 8, kbImportThrottleMs: 0, autoActivateAfterUses: 1, archiveDshDir: join(home, 'arch-dsh'), archiveClaudeDir: join(home, 'arch-claude'), archiveCodexDir: join(home, 'arch-codex'), archiveSyncIntervalMs: 3600000 })
 const dataDir = join(home, 'selfevo')
 const byName = Object.fromEntries(tools)
-check('11 tools registered', tools.size === 11 && ['kb_search','kb_list','kb_add_file','kb_ingest'].every(n => tools.has(n)), [...tools.keys()])
+check('12 tools registered', tools.size === 12 && ['kb_search','kb_list','kb_add_file','kb_ingest','kb_sync'].every(n => tools.has(n)), [...tools.keys()])
 check('systemPrompt section + context registered', sections.length === 1 && contexts.length === 1, { sections: sections.length, contexts: contexts.length })
 check('systemPrompt section mentions selfevo', String(sections[0]?.text).includes('selfevo'))
 check('session/event handler registered', eventHandlers.length === 1)
@@ -52,6 +53,8 @@ check('default dataDir under DSH_HOME (not package)', dataDir === (apply.lastDat
   check('recall auto-records used', usedCount() === 1, usedCount())
   await byName.skill_recall.execute({ query: '部署 DSH 插件' })
   check('auto-used deduped within cooldown', usedCount() === 1, usedCount())
+  const afterActivate = await byName.skill_manage.execute({ op: 'list' })
+  check('skill auto-activates after enough uses', afterActivate.skills[0].status === 'active', afterActivate.skills[0])
   const listed = await byName.skill_manage.execute({ op: 'list' })
   check('list lossless', lossless(listed) && listed.skills.length === 1, listed)
 
@@ -230,6 +233,48 @@ check('default dataDir under DSH_HOME (not package)', dataDir === (apply.lastDat
   emit2(sz, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
   const nudgesZ = JSON.parse(readFileSync(join(dataDir, 'nudge.json'), 'utf8'))
   check('nudge names candidate skills', String(nudgesZ['sess-z'].text).includes('现有技能：'), nudgesZ['sess-z'].text)
+
+  // 8.9 待入库文件在 turn/end 再次提醒
+  const nudgesAfterTurn = JSON.parse(readFileSync(join(dataDir, 'nudge.json'), 'utf8'))
+  check('unresolved pending files are re-nudged', String((nudgesAfterTurn['sess-stranger'] || {}).text || '').includes('待入库'), nudgesAfterTurn['sess-stranger'])
+
+  // 8.10 全源对话档案：DSH(zstd 多帧) / Claude Code / Codex 三源入档 + 检索 + 权限
+  const dshWs = join(home, 'arch-dsh', 'ws1', 'session-arch-dsh')
+  mkdirSync(dshWs, { recursive: true })
+  const frame = (o) => zstdCompressSync(Buffer.from(JSON.stringify(o) + '\n', 'utf8'))
+  writeFileSync(join(dshWs, 'session.v4.jsonl.zstd'), Buffer.concat([
+    frame({ type: 'session', id: 'session-arch-dsh', cwd: 'E:\\proj' }),
+    frame({ type: 'user/message', seq: 1, time: 1700000000000, data: { content: [{ type: 'text', text: '帮我部署 nginx 反向代理' }] } }),
+    frame({ type: 'assistant/message', seq: 2, time: 1700000001000, data: { message: { role: 'assistant', content: [{ type: 'reasoning', text: 'hidden' }, { type: 'text', text: '好的，先看端口占用' }] } } }),
+  ]))
+  mkdirSync(join(home, 'arch-claude', 'p1'), { recursive: true })
+  writeFileSync(join(home, 'arch-claude', 'p1', 's1.jsonl'), [
+    JSON.stringify({ type: 'user', timestamp: '2026-12-01T00:00:00.000Z', sessionId: 'claude-s1', cwd: 'E:\\p', message: { role: 'user', content: 'codex 和 claude 哪个好用' } }),
+    JSON.stringify({ type: 'assistant', timestamp: '2026-12-01T00:00:05.000Z', sessionId: 'claude-s1', cwd: 'E:\\p', message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'x' }, { type: 'text', text: '看场景：claude 写代码稳' }] } }),
+  ].join('\n') + '\n', 'utf8')
+  mkdirSync(join(home, 'arch-codex', '2026', '12'), { recursive: true })
+  writeFileSync(join(home, 'arch-codex', '2026', '12', 'rollout-x.jsonl'), [
+    JSON.stringify({ timestamp: '2026-12-02T00:00:00.000Z', type: 'session_meta', payload: { id: 'codex-s1', cwd: 'E:\\q' } }),
+    JSON.stringify({ timestamp: '2026-12-02T00:00:02.000Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'codex 迁移经验总结' }] } }),
+    JSON.stringify({ timestamp: '2026-12-02T00:00:05.000Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '先说结论：config 要迁' }] } }),
+  ].join('\n') + '\n', 'utf8')
+  const syncRes = await byName.kb_sync.execute({ full: true, maxMs: 20000 })
+  check('kb_sync ingests DSH sessions', syncRes.sources.dsh.added === 2, syncRes)
+  check('kb_sync ingests Claude Code', syncRes.sources['claude-code'].added === 2, syncRes)
+  check('kb_sync ingests Codex', syncRes.sources.codex.added === 2, syncRes)
+  const archHit = await byName.kb_search.execute({ query: 'nginx', archive: true })
+  check('archive search finds DSH history', archHit.hits.some(h => h.kind === 'archive' && h.src === 'dsh' && h.text.includes('nginx')), archHit.hits)
+  const claudeHit = await byName.kb_search.execute({ query: 'claude', archive: true, source: 'claude-code' })
+  check('archive search filters by source', claudeHit.hits.length > 0 && claudeHit.hits.every(h => h.src === 'claude-code'), claudeHit.hits.length)
+  let socialDenied = false
+  try { await byName.kb_search.execute({ query: 'nginx', archive: true }, { agent: { id: 'sess-stranger' } }) } catch { socialDenied = false }
+  const socialArch = await byName.kb_search.execute({ query: 'nginx', archive: true }, { agent: { id: 'sess-stranger' } })
+  check('social scope cannot search archive', !Array.isArray(socialArch.hits) || socialArch.hits.every(h => h.kind !== 'archive'), socialArch)
+  let socialSync = null
+  try { socialSync = await byName.kb_sync.execute({ full: true }, { agent: { id: 'sess-stranger' } }) } catch (e) { socialSync = { ok: false, error: e.message } }
+  check('social scope cannot run kb_sync', socialSync.ok === false, socialSync)
+  const listArch = await byName.kb_list.execute({})
+  check('kb_list reports archive stats', Boolean(listArch.archive) && listArch.archive.sources.dsh.messages >= 2, listArch.archive)
 
   // 9. 清理
   for (const d of disposers) { try { d() } catch { /* ignore */ } }

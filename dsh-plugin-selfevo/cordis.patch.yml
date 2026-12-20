@@ -32,6 +32,17 @@
         # 知识库单文件上限（MB）与文本抽取上限（KB）
         kbMaxFileMB: 20
         kbTextExtractKB: 512
+        # 被 recall 使用达到多少次后 draft → active（不用等显式 success）
+        autoActivateAfterUses: 3
+        # 全源对话档案：自动读入 DSH 会话 / Claude Code / Codex 的对话，统一检索
+        archiveEnabled: true
+        archiveSyncIntervalMs: 20000
+        archiveSyncBudgetMs: 800
+        archiveSearchWindow: 30000
+        # 数据源目录覆盖（留空用默认 ~/.dsh/sessions、~/.claude/projects、~/.codex/sessions）
+        archiveDshDir: ''
+        archiveClaudeDir: ''
+        archiveCodexDir: ''
         # 每日体检报告（dataDir/reports/YYYY-MM-DD.md）
         dailyReport: true
         reportKeepDays: 14
