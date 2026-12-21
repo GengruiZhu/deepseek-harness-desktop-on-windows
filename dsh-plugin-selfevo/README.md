@@ -44,7 +44,7 @@ plugin_manager install_bundle  target=E:\path\to\dsh-plugin-selfevo
 - **nudge 降噪**：同一会话 30 分钟内只提醒一次；提醒里点名 2 个最近更新的技能（"现有技能：X、Y——先 skill_recall 看是否相关"），从泛泛提示变成可执行提示。
 - **文件链路**：好友消息里出现 `[文件 名字]` / `[闪传文件：名字]` 时，自动记到 `<scope>/kb/pending-files.jsonl`，并给该会话一条 nudge 提醒"取下载地址后 kb_add_file"；`kb_list` 会显示 `pendingFiles`。已入库的同名文件自动不再算 pending。
 - `selftest` 扩到 **63 项**（自动记账/去重、nudge 冷却、候选技能、文件待入库、全源档案三源入档与检索）。
-- **全源对话档案（新）**：自动读入本机所有 agent 的对话 —— **DSH 会话**（`~/.dsh/sessions/*/*/session.v4.jsonl.zstd`，多帧 zstd）、**Claude Code**（`~/.claude/projects/*/*.jsonl`）、**Codex**（`~/.codex/sessions/**/*.jsonl` + `archived_sessions`）——规范化成统一格式落 `archive/{dsh,claude-code,codex}.jsonl`，增量（按文件 offset / DSH seq 水位），后台每 20 秒扫一小段，`kb_sync` 可手动强制（`full: true` 跑到追平）。
+- **全源对话档案（新）**：自动读入本机所有 agent 的对话 —— **DSH 会话**（`~/.dsh/sessions/*/*/session.v4.jsonl.zstd`，多帧 zstd）、**Claude Code**（`~/.claude/projects/*/*.jsonl`）、**Codex**（`~/.codex/sessions/**/*.jsonl` + `archived_sessions`）——规范化成统一格式落 `archive/{dsh,claude-code,codex}.jsonl`，增量（按文件 offset / DSH seq 水位）。同步改为**协作式异步**（每处理一批 `setImmediate` 让出事件循环，不阻塞 DSH 宿主）；**默认不后台自动同步**（`archiveAutoSync: false`），由 `kb_sync` 手动触发（单次 `maxMs` 默认 5 秒，上限 60 秒，`full: true` 跑到追平）。
 - **跨源检索**：`kb_search` 新增 `archive: true`（可加 `source: dsh|claude-code|codex`、`sinceDays`），主库/主人会话可用，陌生人会话禁止；`kb_list` 返回 `archive` 统计。用于回答"某个 agent 软件里以前怎么解决的"。
 - **stale 判据修正**：`max(文件 mtime, 最近使用时间)`，用过（recall/feedback）的技能不会仅因文件旧被标 stale。
 - **自动激活**：被 recall 使用达到 `autoActivateAfterUses`（默认 3）次的 draft 技能自动转 `active`（不需要显式 success）。

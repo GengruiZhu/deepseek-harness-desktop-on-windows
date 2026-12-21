@@ -36,6 +36,8 @@
         autoActivateAfterUses: 3
         # 全源对话档案：自动读入 DSH 会话 / Claude Code / Codex 的对话，统一检索
         archiveEnabled: true
+        # 是否后台自动同步（默认关：只由 kb_sync 手动触发，避免占用宿主 CPU）
+        archiveAutoSync: false
         archiveSyncIntervalMs: 20000
         archiveSyncBudgetMs: 800
         archiveSearchWindow: 30000

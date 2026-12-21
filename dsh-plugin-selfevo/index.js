@@ -62,6 +62,7 @@ const DEFAULTS = {
   autoActivateAfterUses: 3,
   // 全源对话档案（DSH / Claude Code / Codex 的对话统一读入可检索）
   archiveEnabled: true,
+  archiveAutoSync: false,
   archiveSyncIntervalMs: 20000,
   archiveSyncBudgetMs: 800,
   archiveSearchWindow: 30000,
@@ -762,14 +763,17 @@ export function apply(ctx, rawConfig = {}) {
     return { lines: complete.split('\n').filter(Boolean), consumed: Buffer.byteLength(complete, 'utf8'), meta: prevMeta }
   }
 
-  // ① DSH 自己的会话（session.v4.jsonl.zstd，多帧 zstd）
-  function syncDshArchive(st, deadline, full) {
+  const tick = () => new Promise(r => setImmediate(r))
+
+  // ① DSH 自己的会话（session.v4.jsonl.zstd，多帧 zstd）—— 协作式 async：每处理一小批就让出事件循环
+  async function syncDshArchive(st, deadline, full) {
     const root = (cfg.archiveDshDir && String(cfg.archiveDshDir).trim()) || join(dshHome, 'sessions')
     let added = 0
     let files = 0
     let incomplete = false
     let workspaces = []
     try { workspaces = readdirSync(root, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name) } catch { return { added, files, incomplete } }
+    outerDsh:
     for (const w of workspaces) {
       let sessions = []
       try { sessions = readdirSync(join(root, w), { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name) } catch { continue }
@@ -790,8 +794,11 @@ export function apply(ctx, rawConfig = {}) {
         let meta = prev.meta || {}
         let frameOffset = offset
         let idx = 0
+        let frames = 0
         const entries = []
         while (idx < buf.length - 4) {
+          if (!full && Date.now() > deadline) { incomplete = true; break }
+          if ((frames++ & 63) === 0) await tick()
           const hit = buf.indexOf(ARCHIVE_MAGIC, idx)
           if (hit < 0) break
           frameOffset = offset + hit
@@ -827,20 +834,21 @@ export function apply(ctx, rawConfig = {}) {
         }
         st.files[file] = { offset: frameOffset, lastSeq, meta, size }
         added += archiveAppend(st, 'dsh', entries)
+        if (incomplete) break outerDsh
       }
-      if (incomplete) break
     }
     return { added, files, incomplete }
   }
 
   // ② Claude Code（~/.claude/projects/<project>/<session>.jsonl）
-  function syncClaudeArchive(st, deadline, full) {
+  async function syncClaudeArchive(st, deadline, full) {
     const root = (cfg.archiveClaudeDir && String(cfg.archiveClaudeDir).trim()) || join(process.env.USERPROFILE || homedir(), '.claude', 'projects')
     let added = 0
     let files = 0
     let incomplete = false
     let projects = []
     try { projects = readdirSync(root, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name) } catch { return { added, files, incomplete } }
+    outerClaude:
     for (const proj of projects) {
       let names = []
       try { names = readdirSync(join(root, proj)).filter(f => f.endsWith('.jsonl')) } catch { continue }
@@ -858,7 +866,14 @@ export function apply(ctx, rawConfig = {}) {
         if (!lines.length) continue
         let meta = prev.meta || {}
         const entries = []
-        for (const line of lines) {
+        let processedBytes = 0
+        let i = 0
+        let stopNow = false
+        for (; i < lines.length; i += 1) {
+          if (!full && Date.now() > deadline) { incomplete = true; stopNow = true; break }
+          if ((i & 63) === 0) await tick()
+          const line = lines[i]
+          processedBytes += Buffer.byteLength(line, 'utf8') + 1
           let o
           try { o = JSON.parse(line) } catch { continue }
           if (o.sessionId) meta = { ...meta, session: String(o.sessionId) }
@@ -872,16 +887,17 @@ export function apply(ctx, rawConfig = {}) {
           if (!textOut.trim()) continue
           entries.push({ at: Date.parse(o.timestamp) || Number(o.sentAtMs) || 0, src: 'claude-code', session: meta.session || name, project: meta.cwd || proj, role: o.type, text: textOut.trim().slice(0, 4000) })
         }
-        st.files[file] = { offset: offset + consumed, meta, size }
+        const advance = stopNow ? processedBytes : consumed
+        st.files[file] = { offset: offset + advance, meta, size }
         added += archiveAppend(st, 'claude-code', entries)
+        if (stopNow) break outerClaude
       }
-      if (incomplete) break
     }
     return { added, files, incomplete }
   }
 
   // ③ Codex（~/.codex/sessions/**/rollout-*.jsonl + archived_sessions）
-  function syncCodexArchive(st, deadline, full) {
+  async function syncCodexArchive(st, deadline, full) {
     const userHome = process.env.USERPROFILE || homedir()
     const roots = []
     const customDir = cfg.archiveCodexDir && String(cfg.archiveCodexDir).trim()
@@ -892,6 +908,7 @@ export function apply(ctx, rawConfig = {}) {
     let added = 0
     let files = 0
     let incomplete = false
+    outerCodex:
     for (const file of filesList) {
       if (!full && Date.now() > deadline) { incomplete = true; break }
       let size = 0
@@ -905,7 +922,13 @@ export function apply(ctx, rawConfig = {}) {
       if (!lines.length) continue
       let meta = prev.meta || {}
       const entries = []
-      for (const line of lines) {
+      let processedBytes = 0
+      let stopNow = false
+      for (let i = 0; i < lines.length; i += 1) {
+        if (!full && Date.now() > deadline) { incomplete = true; stopNow = true; break }
+        if ((i & 63) === 0) await tick()
+        const line = lines[i]
+        processedBytes += Buffer.byteLength(line, 'utf8') + 1
         let o
         try { o = JSON.parse(line) } catch { continue }
         if (o.type === 'session_meta' && o.payload) {
@@ -923,13 +946,15 @@ export function apply(ctx, rawConfig = {}) {
         if (role === 'user' && /^\s*<(environment_context|app-context|user_instructions)/.test(textOut)) continue
         entries.push({ at: Date.parse(o.timestamp) || 0, src: 'codex', session: meta.session || basename(file), project: meta.cwd || '', role, text: textOut.trim().slice(0, 4000) })
       }
-      st.files[file] = { offset: offset + consumed, meta, size }
+      const advance = stopNow ? processedBytes : consumed
+      st.files[file] = { offset: offset + advance, meta, size }
       added += archiveAppend(st, 'codex', entries)
+      if (stopNow) break outerCodex
     }
     return { added, files, incomplete }
   }
 
-  function syncArchive(opts = {}) {
+  async function syncArchive(opts = {}) {
     if (!cfg.archiveEnabled) return { ok: false, reason: 'archive disabled' }
     if (archiveBusy) return { ok: false, reason: 'busy' }
     archiveBusy = true
@@ -942,7 +967,8 @@ export function apply(ctx, rawConfig = {}) {
       let incomplete = false
       for (const [name, fn] of [['claude-code', syncClaudeArchive], ['codex', syncCodexArchive], ['dsh', syncDshArchive]]) {
         if (!full && Date.now() > deadline) { incomplete = true; break }
-        const res = fn(st, deadline, full)
+        await tick()
+        const res = await fn(st, deadline, full)
         result[name] = { added: res.added, files: res.files }
         if (res.incomplete) incomplete = true
         saveArchiveState(st)
@@ -1306,11 +1332,11 @@ export function apply(ctx, rawConfig = {}) {
   } catch { /* timer unavailable */ }
 
   try {
-    if (cfg.archiveEnabled) {
+    if (cfg.archiveEnabled && cfg.archiveAutoSync) {
       let archiveTimer = null
-      const kick = setTimeout(() => { try { syncArchive({ maxMs: Number(cfg.archiveSyncBudgetMs) || 800 }) } catch { /* ignore */ } }, 4000)
+      const kick = setTimeout(() => { syncArchive({ maxMs: Number(cfg.archiveSyncBudgetMs) || 800 }).catch(() => {}) }, 4000)
       if (typeof kick.unref === 'function') kick.unref()
-      archiveTimer = setInterval(() => { try { syncArchive({ maxMs: Number(cfg.archiveSyncBudgetMs) || 800 }) } catch { /* ignore */ } }, Math.max(2000, Number(cfg.archiveSyncIntervalMs) || 20000))
+      archiveTimer = setInterval(() => { syncArchive({ maxMs: Number(cfg.archiveSyncBudgetMs) || 800 }).catch(() => {}) }, Math.max(2000, Number(cfg.archiveSyncIntervalMs) || 20000))
       if (typeof archiveTimer.unref === 'function') archiveTimer.unref()
       ctx.effect(() => () => { try { clearTimeout(kick); clearInterval(archiveTimer) } catch { /* ignore */ } })
     }
