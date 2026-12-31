@@ -10,6 +10,8 @@
           waitTimeoutMs: 600000
           maxOutputChars: 60000
           autoApprove: false
+          # 复用旧会话前把权限预设对齐到 DSH 当前默认预设（通常 danger-full-access；也可写具体预设名；keep=不改）
+          reusePermissionPreset: default
         # 出站：DSH 侧可调用的外部 agent 命令。args 里的 {prompt} 会替换成任务文本；
         # 没有 {prompt} 时把任务写进 stdin。
         outbound:

@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url'
 export const name = 'dsh-plugin-duoconnect'
 export const inject = ['tools']
 
-const VERSION = '0.1.0'
+const VERSION = '0.1.1'
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 
@@ -31,6 +31,9 @@ const DEFAULTS = {
     waitTimeoutMs: 600_000,
     maxOutputChars: 60_000,
     defaultCwd: '',
+    // 复用旧会话前把权限预设对齐到哪个值：'default' = DSH 当前默认预设（通常是 danger-full-access）；
+    // 也可写具体预设名；'keep' = 不改（旧会话的 workspace-write+ask 可能卡审批）。
+    reusePermissionPreset: 'default',
   },
   outbound: {
     agents: [],
@@ -193,7 +196,7 @@ function mcpTools() {
   return [
     {
       name: 'dsh_prompt',
-      description: '把一条任务交给 DSH 执行并等它跑完，返回最终的助手文本。默认新建会话；传 sessionId 可复用已有会话。',
+      description: '把一条任务交给 DSH 执行并等它跑完，返回最终的助手文本。默认新建会话；传 sessionId 可复用已有会话（v0.1.1：复用前会自动把该会话的权限预设对齐到 DSH 当前默认预设，通常是 danger-full-access，避免旧会话 workspace-write+ask 卡审批）。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -202,6 +205,7 @@ function mcpTools() {
           cwd: { type: 'string', description: '新会话的工作目录，默认取插件配置。' },
           timeoutMs: { type: 'number', description: '等待回合结束的超时毫秒数。' },
           mode: { type: 'string', enum: ['queue', 'steer'], description: '投递方式，默认 queue。' },
+          permissionPreset: { type: 'string', description: '复用旧会话时使用的权限预设：省略=跟随 DSH 默认预设（通常是 danger-full-access）；也可显式传预设名；"keep"=保持原样。对新会话无效。' },
         },
         required: ['prompt'],
         additionalProperties: false,
@@ -328,6 +332,59 @@ export function apply(ctx, rawConfig = {}) {
     return created.sessionId
   }
 
+  /** Read the current permission preset of a live session (best effort). */
+  function currentPermissionPreset(sessionId, agent) {
+    try {
+      const presets = ctx.get('permissionPresets')
+      if (!presets || typeof presets.current !== 'function') return undefined
+      const sessions = ctx.get('sessions')
+      const session = agent && agent.session ? agent.session : (sessions && typeof sessions.get === 'function' ? sessions.get(sessionId) : undefined)
+      if (!session) return undefined
+      return presets.current(session)
+    } catch { return undefined }
+  }
+
+  /**
+   * v0.1.1: 入站复用旧会话前，把它的权限预设对齐到 DSH 当前默认预设（通常 danger-full-access）。
+   *
+   * 背景：老会话（GUI 里建的）常是 workspace-write + approval ask。DuoConnect 从外部派活时，
+   * 模型一旦调用带 sandbox_permissions=danger-full-access 的工具，DSH 就会挂起 approval/asked；
+   * 这张卡只在那个会话的 GUI 视图里出现，外部 agent 点不到，dsh_prompt 只能等到 input-required。
+   * 新建的 DuoConnect 会话本来就是默认预设，所以这里把复用会话也对齐，默认行为一致。
+   * 可用调用参数 permissionPreset 覆盖；传 'keep' 保持原样。
+   */
+  async function alignReusedSessionPermission(sessionId, requestedPreset) {
+    const presets = ctx.get('permissionPresets')
+    if (!presets || typeof presets.setPreset !== 'function' || typeof presets.catalog !== 'function') {
+      return { applied: false, reason: 'permissionPresets service unavailable' }
+    }
+    const requested = typeof requestedPreset === 'string' ? requestedPreset.trim() : ''
+    const configured = typeof inbound.reusePermissionPreset === 'string' && inbound.reusePermissionPreset.trim() ? inbound.reusePermissionPreset.trim() : 'default'
+    const mode = requested || configured
+    if (mode === 'keep') return { applied: false, reason: 'keep' }
+    let catalog
+    try { catalog = presets.catalog() } catch (error) { return { applied: false, reason: 'catalog failed: ' + (error instanceof Error ? error.message : String(error)) } }
+    const names = Array.isArray(catalog && catalog.options) ? catalog.options.map(item => item && item.value).filter(Boolean) : []
+    const target = mode === 'default' ? String((catalog && catalog.defaultPreset) || '') : mode
+    if (!target) return { applied: false, reason: 'no defaultPreset returned by DSH' }
+    if (!names.includes(target)) return { applied: false, reason: 'unknown preset "' + target + '" (available: ' + (names.join(', ') || 'none') + ')' }
+    const service = sessionController()
+    let agent
+    try {
+      const resolved = await service.resolveAgent(sessionId)
+      if (resolved && resolved.agent) agent = resolved.agent
+    } catch { /* let setPreset report the authoritative failure */ }
+    const before = currentPermissionPreset(sessionId, agent)
+    if (before === target) return { applied: false, reason: 'already-aligned', preset: target }
+    try {
+      const selection = presets.setPreset({ sessionId, preset: target })
+      const after = selection && typeof selection.currentValue === 'string' ? selection.currentValue : currentPermissionPreset(sessionId, agent)
+      return { applied: after !== before, before: before ?? null, preset: after ?? target }
+    } catch (error) {
+      return { applied: false, reason: 'setPreset failed: ' + (error instanceof Error ? error.message : String(error)), before: before ?? null, requested: target }
+    }
+  }
+
   /** Poll the session until its agent reports a running turn (or the budget ends). */
   async function waitForTurnStart(service, sessionId, budgetMs = 5_000) {
     const deadline = Date.now() + budgetMs
@@ -354,15 +411,40 @@ export function apply(ctx, rawConfig = {}) {
     const service = sessionController()
     const sessionId = await ensureSession(options)
 
+    // v0.1.1: 复用旧会话 → 先把权限预设对齐（默认跟随 DSH 默认预设，通常是 danger-full-access）
+    let permission
+    if (options.sessionId) {
+      try { permission = await alignReusedSessionPermission(sessionId, options.permissionPreset) } catch (error) {
+        permission = { applied: false, reason: 'permission align failed: ' + (error instanceof Error ? error.message : String(error)) }
+      }
+    }
+
     let afterSeq
+    let preState = null
     try {
       const before = await service.state({ sessionId })
+      preState = before
       if (before && typeof before.cursor === 'number') afterSeq = before.cursor
     } catch {
       // state is best-effort; the wait below still settles on the agent's idle edge
     }
 
     const startedAt = Date.now()
+    if (preState && preState.running && Array.isArray(preState.pendingInput) && preState.pendingInput.length > 0) {
+      // 已经在等用户输入/审批（例如旧会话遗留的 approval 卡片）——排队也没用，直接说明白。
+      return {
+        ok: false,
+        sessionId,
+        reason: 'input-required',
+        hasOutput: false,
+        text: '',
+        elapsedMs: 0,
+        interrupted: false,
+        pendingInput: preState.pendingInput,
+        ...(permission ? { permission } : {}),
+        hint: '该会话正在等待 DSH 界面上的用户输入/审批（例如 approval 卡片），DuoConnect 无法代点；请在 DSH 打开该会话处理，或调用 dsh_cancel 取消这个回合后重试。',
+      }
+    }
     await service.prompt({
       requestId: randomUUID(),
       sessionId,
@@ -391,6 +473,13 @@ export function apply(ctx, rawConfig = {}) {
       text: truncate(text, maxOutputChars),
       elapsedMs: Date.now() - startedAt,
       interrupted: reason === 'timeout',
+      ...(permission ? { permission } : {}),
+      ...(waited && waited.state && Array.isArray(waited.state.pendingInput) && waited.state.pendingInput.length > 0
+        ? { pendingInput: waited.state.pendingInput }
+        : {}),
+      ...(reason === 'input-required'
+        ? { hint: '该会话在等 DSH 界面上的用户输入/审批（例如 approval 卡片），DuoConnect 无法代点；请在 DSH 打开该会话处理，或 dsh_cancel 后重试。' }
+        : {}),
     }
   }
 
@@ -462,6 +551,7 @@ export function apply(ctx, rawConfig = {}) {
         cwd: body.cwd,
         timeoutMs: body.timeoutMs,
         mode: body.mode,
+        permissionPreset: body.permissionPreset,
       })
     }
     if (op === 'sessions') return { sessions: await listInboundSessions(Number(body.limit) || 20) }
@@ -493,7 +583,7 @@ export function apply(ctx, rawConfig = {}) {
         const args = (params.arguments && typeof params.arguments === 'object') ? params.arguments : {}
         let payload
         if (toolName === 'dsh_prompt') {
-          payload = await promptInbound({ prompt: args.prompt, sessionId: args.sessionId, cwd: args.cwd, timeoutMs: args.timeoutMs, mode: args.mode })
+          payload = await promptInbound({ prompt: args.prompt, sessionId: args.sessionId, cwd: args.cwd, timeoutMs: args.timeoutMs, mode: args.mode, permissionPreset: args.permissionPreset })
         } else if (toolName === 'dsh_sessions') {
           payload = { sessions: await listInboundSessions(Number(args.limit) || 20) }
         } else if (toolName === 'dsh_cancel') {

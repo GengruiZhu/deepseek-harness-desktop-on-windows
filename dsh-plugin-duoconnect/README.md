@@ -81,3 +81,10 @@ outbound:
 - 会话需要人工审批时 `dsh_prompt` 以 `reason: "input-required"` 提前返回，不会替你点同意。
 - 外部 agent 必须能非交互运行并把结果写到 stdout。
 - Windows 的 npm `.cmd` shim 会被解析成真实可执行文件/Node 脚本再直接 spawn（不经 shell）；解析失败才退回 `cmd.exe`，此时任务需走 stdin。
+
+## 0.1.1 — 复用旧会话的权限对齐（修 input-required）
+
+- 旧会话（如 GUI 里建的）可能是 `workspace-write + approval ask`。外部 agent 通过 `dsh_prompt` 复用它时，工具一旦申请 `sandbox_permissions: danger-full-access` 就会挂起 `approval/asked`；这张审批卡只在那个会话的 DSH 界面里出现，外部点不到，调用就一直等到 `input-required`。
+- 现在 `dsh_prompt` 在复用会话（传了 `sessionId`）之前，会调用 DSH 的 `permissionPresets.setPreset({ sessionId, preset })` 把权限预设对齐到 **DSH 当前默认预设**（`catalog().defaultPreset`，你的环境是 `danger-full-access + never`，与 DuoConnect 新建会话一致）。调用方可以用 `permissionPreset` 参数覆盖，或传 `keep` 保持原样；配置项 `inbound.reusePermissionPreset` 也可改默认值。
+- 返回体里新增：`permission: { before, preset, applied }`（本次复用是否做了对齐）；`pendingInput: ['approval']` 与 `hint`（当会话仍在等 GUI 审批时直接返回，不再白等到超时）。
+- 如果旧会话已经遗留了 `approval/asked` 卡片：仍要人工在 DSH 里处理，或先 `dsh_cancel` 那个回合再重试（`dsh_prompt` 现在会提前把它报出来）。
