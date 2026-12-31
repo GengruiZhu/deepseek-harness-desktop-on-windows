@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url'
 export const name = 'dsh-plugin-duoconnect'
 export const inject = ['tools']
 
-const VERSION = '0.1.1'
+const VERSION = '0.1.2'
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 
@@ -163,20 +163,29 @@ function normalizeAgent(raw, index) {
   }
 }
 
-/** Extract the last committed assistant text at or after minSeq from session history records. */
+/**
+ * Extract the final committed assistant text at or after minSeq from wait output.
+ * DSH's SessionController.wait returns output.records newest-first (seq descending);
+ * do NOT rely on array order — pick the text-bearing assistant/message with max seq.
+ */
 function extractAssistantText(records, minSeq) {
+  let bestSeq = -1
   let text = ''
   for (const record of Array.isArray(records) ? records : []) {
     const event = record && record.type === 'event' ? record.event : undefined
     if (!event || event.type !== 'assistant/message') continue
-    if (typeof minSeq === 'number' && typeof event.seq === 'number' && event.seq <= minSeq) continue
+    const seq = typeof event.seq === 'number' ? event.seq : -1
+    if (typeof minSeq === 'number' && seq <= minSeq) continue
+    if (seq <= bestSeq) continue
     const blocks = event.data && event.data.message && event.data.message.content
     if (!Array.isArray(blocks)) continue
     const parts = []
     for (const block of blocks) {
-      if (block && block.type === 'text' && typeof block.text === 'string') parts.push(block.text)
+      if (block && block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) parts.push(block.text)
     }
-    if (parts.length > 0) text = parts.join('\n')
+    if (parts.length === 0) continue
+    bestSeq = seq
+    text = parts.join('\n')
   }
   return text
 }
@@ -385,14 +394,16 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
-  /** Poll the session until its agent reports a running turn (or the budget ends). */
-  async function waitForTurnStart(service, sessionId, budgetMs = 5_000) {
+  /** Poll until the session has moved past afterSeq (turn started, or a fast turn already finished). */
+  async function waitForTurnStart(service, sessionId, afterSeq, budgetMs = 5_000) {
     const deadline = Date.now() + budgetMs
     while (Date.now() < deadline) {
       try {
-        const state = await service.state({ sessionId })
-        if (state && (state.running === true || state.active === true
-          || (Array.isArray(state.queue) && state.queue.length > 0))) return true
+        // state(request, signal) REQUIRES the AbortSignal: readState() starts with signal.throwIfAborted().
+        const state = await service.state({ sessionId }, AbortSignal.timeout(2_000))
+        const cursor = state && typeof state.cursor === 'number' ? state.cursor : -1
+        if (typeof afterSeq === 'number' && cursor > afterSeq) return true
+        if (state && state.running === true) return true
       } catch {
         // transient state read failure — keep polling until the budget ends
       }
@@ -408,6 +419,9 @@ export function apply(ctx, rawConfig = {}) {
     const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
       ? Math.min(options.timeoutMs, 1_800_000)
       : waitTimeoutMs
+    const startedAt = Date.now()
+    const deadline = startedAt + timeoutMs
+    const remainingMs = () => Math.max(1_000, deadline - Date.now())
     const service = sessionController()
     const sessionId = await ensureSession(options)
 
@@ -419,49 +433,67 @@ export function apply(ctx, rawConfig = {}) {
       }
     }
 
-    let afterSeq
+    /** DSH's state(request, signal) REQUIRES the AbortSignal (readState starts with signal.throwIfAborted()). */
+    const readState = async () => service.state({ sessionId }, AbortSignal.timeout(15_000))
+
+    const inputRequired = (state) => ({
+      ok: false,
+      sessionId,
+      reason: 'input-required',
+      hasOutput: false,
+      text: '',
+      elapsedMs: Date.now() - startedAt,
+      interrupted: false,
+      pendingInput: state && Array.isArray(state.pendingInput) ? state.pendingInput : ['other'],
+      ...(permission ? { permission } : {}),
+      hint: '该会话正在等待 DSH 界面上的用户输入/审批（例如 approval 卡片），DuoConnect 无法代点；请在 DSH 打开该会话处理，或调用 dsh_cancel 取消这个回合后重试。',
+    })
+
     let preState = null
-    try {
-      const before = await service.state({ sessionId })
-      preState = before
-      if (before && typeof before.cursor === 'number') afterSeq = before.cursor
-    } catch {
-      // state is best-effort; the wait below still settles on the agent's idle edge
+    try { preState = await readState() } catch { /* state read best effort; afterSeq may stay undefined */ }
+    if (preState && Array.isArray(preState.pendingInput) && preState.pendingInput.length > 0) return inputRequired(preState)
+
+    // If an earlier turn is still running, wait for it to reach idle BEFORE snapshotting
+    // afterSeq and prompting. Otherwise a queued prompt would stop at the previous turn's
+    // idle edge and return that turn's text to this caller.
+    if (preState && preState.running === true) {
+      let drained = null
+      try {
+        const drainMs = remainingMs()
+        drained = await service.wait({ sessionId, timeoutMs: drainMs, maxMessages: 1 }, AbortSignal.timeout(drainMs + 60_000))
+      } catch { drained = null }
+      if (drained && drained.reason === 'input-required') return inputRequired(drained.state)
+      if (!drained || drained.reason === 'timeout') {
+        return {
+          ok: false, sessionId, reason: 'busy', hasOutput: false, text: '', elapsedMs: Date.now() - startedAt, interrupted: true,
+          ...(permission ? { permission } : {}),
+          hint: '该会话还有前一个回合在跑，等它到 idle 超时了；请稍后重试，或先 dsh_cancel 取消旧回合。',
+        }
+      }
+      preState = drained && drained.state ? drained.state : null
+      if (preState && Array.isArray(preState.pendingInput) && preState.pendingInput.length > 0) return inputRequired(preState)
+      if (!preState) { try { preState = await readState() } catch { /* ignore */ } }
     }
 
-    const startedAt = Date.now()
-    if (preState && preState.running && Array.isArray(preState.pendingInput) && preState.pendingInput.length > 0) {
-      // 已经在等用户输入/审批（例如旧会话遗留的 approval 卡片）——排队也没用，直接说明白。
-      return {
-        ok: false,
-        sessionId,
-        reason: 'input-required',
-        hasOutput: false,
-        text: '',
-        elapsedMs: 0,
-        interrupted: false,
-        pendingInput: preState.pendingInput,
-        ...(permission ? { permission } : {}),
-        hint: '该会话正在等待 DSH 界面上的用户输入/审批（例如 approval 卡片），DuoConnect 无法代点；请在 DSH 打开该会话处理，或调用 dsh_cancel 取消这个回合后重试。',
-      }
-    }
+    const afterSeq = preState && typeof preState.cursor === 'number' ? preState.cursor : undefined
+
     await service.prompt({
       requestId: randomUUID(),
       sessionId,
       mode: options.mode === 'steer' ? 'steer' : 'queue',
       content: [{ type: 'text', text: prompt }],
-    }, AbortSignal.timeout(timeoutMs + 60_000))
+    }, AbortSignal.timeout(remainingMs() + 60_000))
 
-    // The prompt is only admitted, not executed: an immediate wait() can observe
-    // the idle edge *before* this turn starts and return the previous message.
-    const turnStarted = await waitForTurnStart(service, sessionId)
+    // The prompt is only admitted, not executed: wait until the session moves past afterSeq
+    // (new turn started or a very fast turn already finished) before calling wait().
+    const turnStarted = await waitForTurnStart(service, sessionId, afterSeq)
 
     const waited = await service.wait({
       sessionId,
-      timeoutMs,
+      timeoutMs: remainingMs(),
       ...(afterSeq !== undefined ? { afterSeq } : {}),
-      maxMessages: 12,
-    }, AbortSignal.timeout(timeoutMs + 60_000))
+      maxMessages: 50,
+    }, AbortSignal.timeout(remainingMs() + 60_000))
 
     const text = extractAssistantText(waited && waited.output && waited.output.records, afterSeq)
     const reason = (waited && waited.reason) || 'unknown'
@@ -833,6 +865,11 @@ export function apply(ctx, rawConfig = {}) {
       try { sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) }) } catch { /* response gone */ }
     })
   })
+  // A dsh_prompt can wait far longer than Node's default 300s requestTimeout. Disable the
+  // request/header timers and keep idle keep-alive sockets a little longer than clients.
+  server.requestTimeout = 0
+  server.headersTimeout = 0
+  server.keepAliveTimeout = 65_000
   runtime.server = server
   server.on('error', (error) => {
     runtime.lastError = `listen ${listenHost}:${listenPort}: ${error instanceof Error ? error.message : String(error)}`
@@ -859,9 +896,13 @@ export function apply(ctx, rawConfig = {}) {
 
   ctx.effect(() => () => {
     try { server.close() } catch { /* already closed */ }
+    try { server.closeAllConnections?.() } catch { /* older Node */ }
     try {
       const current = existsSync(stateFile()) ? JSON.parse(readFileSync(stateFile(), 'utf8')) : {}
-      writeFileSync(stateFile(), JSON.stringify({ ...current, stoppedAt: Date.now(), pid: process.pid }, null, 2), { mode: 0o600 })
+      // Only mark stopped if this instance still owns state.json (a reload may already have a newer instance).
+      if (current.startedAt === undefined || current.startedAt === runtime.startedAt) {
+        writeFileSync(stateFile(), JSON.stringify({ ...current, stoppedAt: Date.now(), pid: process.pid }, null, 2), { mode: 0o600 })
+      }
     } catch { /* state file is best-effort */ }
   })
 }

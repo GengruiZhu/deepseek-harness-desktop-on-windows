@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DuoConnect stdio MCP bridge.
+ * DuoConnect stdio MCP bridge (v0.1.2).
  *
  * Speaks MCP over stdio (newline-delimited JSON-RPC) and forwards every message
  * to the DuoConnect HTTP MCP endpoint that the running DSH host exposes.
@@ -8,12 +8,22 @@
  *   ~/.dsh/duoconnect/state.json  (or DUOCONNECT_STATE)
  * Environment overrides: DUOCONNECT_URL / DUOCONNECT_TOKEN.
  *
- * Only Node builtins + global fetch are used so it can run under any Node 18+.
+ * Only Node builtins are used (http/https, not global fetch) so it can run under
+ * any Node 18+ and never hits undici's implicit 300s headersTimeout.
+ *
+ * v0.1.2 fixes:
+ *  - requests are no longer serialized: dsh_cancel / dsh_health / ping work while
+ *    a long dsh_prompt is in flight;
+ *  - non-2xx HTTP responses become proper JSON-RPC errors carrying the original id;
+ *  - state.json (port/token) is re-read for each forward and a failed/401 request
+ *    is retried once, so a DSH restart no longer leaves a stale bridge stuck.
  */
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
+import http from 'node:http'
+import https from 'node:https'
 
 function readState() {
   const explicit = process.env.DUOCONNECT_STATE
@@ -38,38 +48,87 @@ function readState() {
   }
 }
 
-const state = readState()
-
-function errorFor(message, errorText) {
+function errorFor(message, errorText, code = -32000) {
   const id = message && Object.prototype.hasOwnProperty.call(message, 'id') ? message.id : undefined
   if (id === undefined) return undefined
-  return { jsonrpc: '2.0', id, error: { code: -32000, message: `DuoConnect bridge: ${errorText}` } }
+  return { jsonrpc: '2.0', id, error: { code, message: `DuoConnect bridge: ${errorText}` } }
 }
 
-async function forward(message) {
-  if (!state.url) {
-    return Array.isArray(message)
-      ? message.map(item => errorFor(item, `no DSH endpoint (state file: ${state.path}${state.error ? ` — ${state.error}` : ''})`)).filter(Boolean)
-      : errorFor(message, `no DSH endpoint (state file: ${state.path}${state.error ? ` — ${state.error}` : ''})`)
-  }
-  const response = await fetch(state.url, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      ...(state.token ? { authorization: `Bearer ${state.token}` } : {}),
-    },
-    body: JSON.stringify(message),
+function errorsFor(message, errorText, code = -32000) {
+  return Array.isArray(message)
+    ? message.map(item => errorFor(item, errorText, code)).filter(Boolean)
+    : errorFor(message, errorText, code)
+}
+
+function brief(text) {
+  return String(text || '').replace(/\s+/g, ' ').trim().slice(0, 240)
+}
+
+/** POST JSON via node:http(s). No implicit timeout: a dsh_prompt may legitimately run for many minutes. */
+function postJson(url, token, payload) {
+  return new Promise((resolve, reject) => {
+    let target
+    try { target = new URL(url) } catch (error) { reject(error); return }
+    const transport = target.protocol === 'https:' ? https : http
+    const body = JSON.stringify(payload)
+    const req = transport.request({
+      protocol: target.protocol,
+      hostname: target.hostname,
+      port: target.port || undefined,
+      path: `${target.pathname}${target.search}`,
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'accept': 'application/json, text/event-stream',
+        'content-length': Buffer.byteLength(body),
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+    }, (res) => {
+      let text = ''
+      res.setEncoding('utf8')
+      res.on('data', (chunk) => { text += chunk })
+      res.on('end', () => resolve({ status: res.statusCode || 0, text }))
+      res.on('error', reject)
+    })
+    req.on('error', reject)
+    req.end(body)
   })
-  if (response.status === 202 || response.status === 204) return undefined
-  const text = await response.text()
-  if (!text) return undefined
-  try {
-    return JSON.parse(text)
-  } catch {
-    return Array.isArray(message)
-      ? message.map(item => errorFor(item, `bad response from DSH: ${text.slice(0, 200)}`)).filter(Boolean)
-      : errorFor(message, `bad response from DSH: ${text.slice(0, 200)}`)
+}
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+
+async function forward(message) {
+  let lastError = null
+  // Re-read state.json on every forward (cheap); retry once so a DSH restart /
+  // token-or-port change heals without restarting the parent MCP client.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const state = readState()
+    if (!state.url) {
+      return errorsFor(message, `no DSH endpoint (state file: ${state.path}${state.error ? ` — ${state.error}` : ''})`)
+    }
+    let response
+    try {
+      response = await postJson(state.url, state.token, message)
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error))
+      if (attempt === 0) { await sleep(150); continue }
+      break
+    }
+    if (response.status === 202 || response.status === 204) return undefined
+    if (response.status === 401) {
+      lastError = new Error(`HTTP 401 from DSH (stale token?): ${brief(response.text)}`)
+      if (attempt === 0) { await sleep(50); continue }
+      return errorsFor(message, lastError.message, -32001)
+    }
+    if (response.status < 200 || response.status >= 300) {
+      return errorsFor(message, `HTTP ${response.status} from DSH: ${brief(response.text)}`)
+    }
+    if (!response.text) return undefined
+    try { return JSON.parse(response.text) } catch {
+      return errorsFor(message, `bad response from DSH: ${brief(response.text)}`)
+    }
   }
+  return errorsFor(message, lastError ? lastError.message : 'forward failed')
 }
 
 function write(payload) {
@@ -78,31 +137,36 @@ function write(payload) {
 }
 
 const input = createInterface({ input: process.stdin, crlfDelay: Infinity })
-let queue = Promise.resolve()
+const pending = new Set()
+
+async function handleLine(line) {
+  if (!line.trim()) return
+  let message
+  try {
+    message = JSON.parse(line)
+  } catch {
+    write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'DuoConnect bridge: parse error' } })
+    return
+  }
+  try {
+    write(await forward(message))
+  } catch (error) {
+    const text = error instanceof Error ? error.message : String(error)
+    write(errorsFor(message, text))
+  }
+}
 
 input.on('line', (line) => {
-  if (!line.trim()) return
-  queue = queue.then(async () => {
-    let message
-    try {
-      message = JSON.parse(line)
-    } catch {
-      write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'DuoConnect bridge: parse error' } })
-      return
-    }
-    try {
-      write(await forward(message))
-    } catch (error) {
-      const text = error instanceof Error ? error.message : String(error)
-      write(Array.isArray(message)
-        ? message.map(item => errorFor(item, text)).filter(Boolean)
-        : errorFor(message, text))
-    }
-  })
+  // No global queue: dsh_cancel / dsh_health / ping / dsh_sessions must be able
+  // to overtake a long-running dsh_prompt. Each JSON-RPC line is written whole.
+  const run = handleLine(line)
+  pending.add(run)
+  run.finally(() => pending.delete(run))
 })
 
 input.on('close', () => {
-  queue.finally(() => process.exit(0))
+  if (pending.size === 0) process.exit(0)
+  Promise.allSettled([...pending]).finally(() => process.exit(0))
 })
 
 process.on('SIGTERM', () => process.exit(0))

@@ -88,3 +88,13 @@ outbound:
 - 现在 `dsh_prompt` 在复用会话（传了 `sessionId`）之前，会调用 DSH 的 `permissionPresets.setPreset({ sessionId, preset })` 把权限预设对齐到 **DSH 当前默认预设**（`catalog().defaultPreset`，你的环境是 `danger-full-access + never`，与 DuoConnect 新建会话一致）。调用方可以用 `permissionPreset` 参数覆盖，或传 `keep` 保持原样；配置项 `inbound.reusePermissionPreset` 也可改默认值。
 - 返回体里新增：`permission: { before, preset, applied }`（本次复用是否做了对齐）；`pendingInput: ['approval']` 与 `hint`（当会话仍在等 GUI 审批时直接返回，不再白等到超时）。
 - 如果旧会话已经遗留了 `approval/asked` 卡片：仍要人工在 DSH 里处理，或先 `dsh_cancel` 那个回合再重试（`dsh_prompt` 现在会提前把它报出来）。
+
+## 0.1.2 — 修复回显旧回合 + 连接稳定性
+
+- **修回显旧回合（根因）**：`service.state(request, signal)` 必须带 `AbortSignal`（DSH 的 readState 开头就是 `signal.throwIfAborted()`）。之前的 `service.state({ sessionId })` 抛 TypeError 被 catch 吞掉 → `afterSeq` 永远 undefined、`waitForTurnStart` 永远白等 5 秒。现在所有 state 调用都带 `AbortSignal.timeout(...)`，afterSeq 正确。
+- **按 seq 取最新助手文本**：DSH `wait` 的 `output.records` 是 newest-first（seq 倒序）；`extractAssistantText` 不再按数组顺序覆盖，改为在 `seq > afterSeq` 的记录里取 seq 最大的 non-empty assistant/message。`maxMessages` 12 → 50。
+- **排队/竞态**：`waitForTurnStart(service, sessionId, afterSeq)` 以 cursor 前进或 running 为准，不再用 active；若目标会话上一回合还在跑，先等它到 idle，再快照 afterSeq、发 prompt、等新回合，避免停在前一个回合的 idle 边沿。
+- **长任务断连**：stdio 桥不再用 global fetch（undici 默认 headersTimeout 300 秒），改用 `node:http(s).request` 无隐式超时；DSH HTTP server 设 `requestTimeout=0`、`headersTimeout=0`、`keepAliveTimeout=65000`。
+- **桥接并发**：去掉全局串行 queue，dsh_prompt 在跑时 dsh_cancel / dsh_health / dsh_sessions / ping 照常回包。
+- **非 2xx 应答**：401/400/413/500 等 HTTP 错误转成带原 id 的标准 JSON-RPC error，不再把裸 JSON 写回 stdout。
+- **自愈**：桥每次 forward 重新读 state.json（端口/token 变化即时生效），连接失败或 401 时重试一次；插件卸载时 `server.closeAllConnections()` 并只在 startedAt 仍是本实例时写 stoppedAt，避免热重载 EADDRINUSE / 旧实例覆盖新 state。

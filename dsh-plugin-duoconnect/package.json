@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-duoconnect",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "description": "Bidirectional bridge between DeepSeek Harness and other coding agents: external agents can dispatch work to DSH over MCP, and DSH can call Claude Code / Codex / Gemini / custom CLIs as tools.",
   "exports": {
